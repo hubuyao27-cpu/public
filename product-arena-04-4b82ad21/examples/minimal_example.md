@@ -62,36 +62,43 @@
 
 ---
 
-## 2. 标准 3 步调用命令
+## 2. 标准调用命令
 
 ```bash
 SKILL_DIR="/skills/weekly-skill"
 mkdir -p /app/work /app/output
 
-# Step 1: 一键解析契约、无损抽取 [locator] 语料、生成 digest 与 skeleton 并落盘 partial 断点
-python3 -B "$SKILL_DIR/scripts/prepare_workspace.py" \
-  --input-dir /input --work-dir /app/work --out-dir /app/output
+# Step 1 & 2: 检查契约并生成精炼证据摘要
+python3 "$SKILL_DIR/scripts/inspect_case.py" --input-dir /input --out /app/work/case_plan.json
+python3 "$SKILL_DIR/scripts/ingest_materials.py" --case-plan /app/work/case_plan.json \
+  --out-ledger /app/work/source_ledger.json --out-digest /app/work/evidence_digest.md
 
-# Step 2: 阅读 /app/work/evidence_digest.md（如需核查全文细节可用 query_sources.py）
-python3 -B "$SKILL_DIR/scripts/query_sources.py" \
-  --extracted-dir /app/work/extracted --section Limitations --limit 20
-# 随后将正文写入 /app/work/manuscript.md（内文使用 [R01] 引用键），并完善 /app/work/section_payload.json
+# Step 3: 尽早落盘 partial 断点
+python3 "$SKILL_DIR/scripts/assemble_deliverables.py" --case-plan /app/work/case_plan.json \
+  --ledger /app/work/source_ledger.json --checkpoint partial --out-dir /app/output
 
-# Step 3: 一键校验与终稿组装（自动重排编号并将 [R01] 渲染为目标格式 [1]）
-python3 -B "$SKILL_DIR/scripts/finalize_workspace.py" \
-  --work-dir /app/work --out-dir /app/output
+# Step 4: 阅读 /app/work/evidence_digest.md，写入 /app/work/section_payload.json
+# （此处由 Agent 基于 digest 与模板生成结构化 JSON）
+
+# Step 5: 十轴机械核验
+python3 "$SKILL_DIR/scripts/verify_intro_rw.py" --payload /app/work/section_payload.json \
+  --ledger /app/work/source_ledger.json --case-plan /app/work/case_plan.json \
+  --out /app/work/verification_report.json
+
+# Step 6: 组装最终产物
+python3 "$SKILL_DIR/scripts/assemble_deliverables.py" --case-plan /app/work/case_plan.json \
+  --ledger /app/work/source_ledger.json --payload /app/work/section_payload.json \
+  --verification /app/work/verification_report.json --checkpoint final --out-dir /app/output
 ```
 
 ---
 
 ## 3. 示意输出片段（ILLUSTRATIVE OUTPUT）
 
-### 3.1 基础写法 vs Skill 写法对比（示意）
-- **基础模型常见失败**：*“近年来，精馏过程模拟受到广泛关注 [1-2]。Zhang 等 [1] 提出了模型。Chen 等 [2] 也提出了模型。本文彻底解决了代理模型精度问题。”*（空洞套话 + 逐篇流水账 + 无界断言）
-- **本 Skill 输出片段（`introduction_and_related_work.md`）**：
-  > **1. 引言**  
-  > 化工精馏塔稳态严格模拟需迭代求解高维 MESH 方程组，在回流比宽范围变工况优化中单次求解耗时成为在线调度瓶颈[2]。早期研究采用固定操作条件下的降阶代理模型[1]，虽降低了计算开销，但在进料组成或回流比越界时误差显著增大；近期图神经网络代理方法[2]改善了拓扑表达，却缺乏质量守恒硬约束，在稀疏采样边界条件下仍可能违背相平衡关系。结合文献局限与工程观测[作者判断]，现有路线在**“跨回流比（1.5–3.0）泛化精度”**与**“物理守恒一致性”**之间仍存在明显缺口。  
-  > 为此，本文提出物理约束自适应代理模型 PC-Surrogate（见 `Section 3.2` 与 `Fig. 1`），在 12 块理论板甲醇-水分离工况（回流比 1.5–3.0）下将塔顶纯度预测 MAE 控制在 0.42 mol%，并将推理速度较严格求解提升 38.5x（见 `Table 2`）。
+### 3.1 `introduction_and_related_work.md`（节选）
+> **1. 引言**  
+> 化工精馏塔稳态严格模拟需迭代求解高维 MESH 方程组，在回流比宽范围变工况优化中单次求解耗时成为在线调度瓶颈[R02]。早期研究采用固定操作条件下的降阶代理模型[R01]，虽降低了计算开销，但在进料组成或回流比越界时误差显著增大；近期图神经网络代理方法[R02]改善了拓扑表达，却缺乏质量守恒硬约束，在稀疏采样边界条件下仍可能违背相平衡关系。结合文献局限与工程观测[作者判断]，现有路线在**“跨回流比（1.5–3.0）泛化精度”**与**“物理守恒一致性”**之间仍存在明显缺口。  
+> 为此，本文提出物理约束自适应代理模型 PC-Surrogate（见 `Section 3.2` 与 `Fig. 1`），在 12 块理论板甲醇-水分离工况（回流比 1.5–3.0）下将塔顶纯度预测 MAE 控制在 0.42 mol%，并将推理速度较严格求解提升 38.5x（见 `Table 2`）。
 
 ### 3.2 `result.json` 结构示意（节选）
 ```json
@@ -111,7 +118,7 @@ python3 -B "$SKILL_DIR/scripts/finalize_workspace.py" \
     {
       "contrib_id": "C01",
       "claim_text": "提出物理约束自适应代理模型 PC-Surrogate，在 12 块理论板甲醇-水分离工况下将 MAE 控制在 0.42 mol%，较严格求解提速 38.5x。",
-      "scope_qualification": "仅限 12 块理论板甲醇-水二元分离、回流比 1.5–3.0 工况。",
+      "scope_qualification": "适用于 12 块理论板甲醇-水二元分离、回流比 1.5–3.0 工况。",
       "linked_methods": ["Section 3.2"],
       "linked_figures_tables": ["Fig. 1", "Table 2"],
       "linked_metrics": ["MAE = 0.42 mol%", "38.5x speedup"],

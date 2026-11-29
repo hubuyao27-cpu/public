@@ -1,40 +1,37 @@
-# Sample Reference Library Fixtures (`academic-citation-manager`)
+# Sample Library Fixtures
 
-> Embedded in Markdown (`.md`) for Harbor bundle compatibility. Copy the code blocks below into `refs.bib` and `refs.ris` when running the minimal walkthrough in [minimal_example.md](minimal_example.md).
-
-## `refs.bib` (BibTeX Fixture)
-
+## BibTeX Fixture (`sample_library.bib`)
 ```bibtex
-@misc{Vaswani2017Attention,
-  author = {Vaswani, Ashish and Shazeer, Noam and Parmar, Niki and Uszkoreit, Jakob and Jones, Llion and Gomez, Aidan N. and Kaiser, Lukasz and Polosukhin, Illia},
-  title = {Attention Is All You Need},
-  year = {2017},
-  eprint = {1706.03762},
-  archivePrefix = {arXiv}
+@article{smith2021_ni,
+  author = {John Smith and Alice Lee},
+  title = {Single-Atom Nickel Catalysts for CO2 Reduction},
+  journal = {Nature Catalysis},
+  year = {2021},
+  volume = {4},
+  pages = {100--110},
+  doi = {10.1038/s41929-021-0001},
+  abstract = {Ni-N-C achieves 96% CO Faradaic efficiency.}
 }
 
-@article{Chen2023Catalyst,
-  author = {Chen, Wei and Li, Fang},
-  title = {Hierarchical Single-Atom Nickel Catalysts for Selective CO2 Electroreduction},
-  journal = {Applied Catalysis B: Environmental},
-  year = {2023},
-  volume = {321},
-  pages = {122045},
-  doi = {10.1016/j.apcatb.2022.122045}
+@misc{smith2021_arxiv,
+  author = {John Smith and Alice Lee},
+  title = {Single-Atom Nickel Catalysts for CO2 Reduction},
+  journal = {arXiv preprint arXiv:2101.01234},
+  year = {2021},
+  doi = {10.1038/s41929-021-0001}
 }
 ```
 
-## `refs.ris` (RIS Fixture)
-
+## RIS Fixture (`sample_library.ris`)
 ```ris
-TY  - CONF
-AU  - Vaswani, Ashish
-AU  - Shazeer, Noam
-TI  - Attention Is All You Need
-T2  - Advances in Neural Information Processing Systems (NeurIPS)
-PY  - 2017
-SP  - 5998
-EP  - 6008
+TY  - JOUR
+AU  - Smith, John
+TI  - Electrochemical Impedance Modeling of Porous Electrodes
+JO  - Journal of Electrochemistry
+PY  - 2021
+VL  - 18
+SP  - 22
+EP  - 35
+DO  - 10.1016/j.jelec.2021.0099
 ER  -
-
 ```

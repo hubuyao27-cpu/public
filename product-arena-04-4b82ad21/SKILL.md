@@ -11,54 +11,76 @@ description: >
 
 # Scientific Introduction & Related Work Writer (`sci-intro-rw-writer`)
 
-Transform raw papers, bibliographies, drafts, and experimental logs into **publication-ready Introduction & Related Work** deliverables with verifiable provenance across every citation, gap, and contribution.
+Draft, revise, structure, and mechanically audit academic **Introduction & Related Work** deliverables directly from real source files while preserving end-to-end citation, gap, and contribution provenance.
 
-## Academic Writing Craft Standards (4 Core Guarantees)
-1. **立得住 (Grounded Background — CARS Move 1)**: Open directly with domain lineage, the concrete technical bottleneck, and quantitative constraints backed by `[R01]` sources. Never start with hollow fillers (*"近年来受到广泛关注"* / *"In recent years, ... attracted widespread attention"*).
-2. **分得清 (Taxonomic Related Work — 2D Synthesis + Bridge)**: Group literature into `2–4` explicit methodological or problem-setting routes (never chronological paper-by-paper summaries or unanchored `[1-5]` clusters). Within each route, compare core conclusions, **applicability conditions**, and **limitations** along shared dimensions, and end Related Work with a **bridge paragraph** positioning this work against those exact limits.
-3. **说得实 (Evidence-Chained Research Gaps — CARS Move 2)**: Derive each gap from shared limitations, uncovered operating/data regimes, or inter-study conflicts across cited works; mark uncorroborated synthetic inferences explicitly inline with `[作者判断]` or `[AUTHOR_JUDGMENT]`.
-4. **对得上 (Scoped Contributions & Verified Citations — CARS Move 3)**: Express each contribution via the 4-part formula (`Method + locator` -> `Metric + locator` -> `Operating/Dataset Scope` -> `Boundary`), avoiding unqualified superlatives (*"首次彻底解决"* / *"universally outperforms all"*). Keep 100% metadata fidelity against parsed sources.
-
-Consult `$SKILL_DIR/resources/templates/intro_rw_template.md` for Base-vs-Gold contrast examples and `$SKILL_DIR/resources/edge_cases_and_fallbacks.md` for empty/corrupt/conflicting inputs.
+## Four Core Guarantees
+1. **立得住 (Grounded Background)**: Open directly with domain lineage, concrete technical bottlenecks, and why-now urgency backed by sources — never hollow clichés (*"近年来受到广泛关注"* / *"attracted widespread attention"*).
+2. **分得清 (Taxonomic Related Work)**: Group literature by problem setting, technical route, or evaluation paradigm (`2–4` routes) and compare conclusions, applicability conditions, and limitations across a unified matrix — never chronological paper-by-paper summaries or unanchored citation dumps (`[1-5]`).
+3. **说得实 (Evidence-Chained Research Gaps)**: Derive gaps explicitly from shared limitations, uncovered operating regimes, or inter-study conflicts across cited literature; mark uncorroborated synthetic inferences explicitly as `[作者判断]` / `[AUTHOR_JUDGMENT]`.
+4. **对得上 (Verified Contributions & Citations)**: Bind every contribution to specific methods, figures, tables, and grounded metrics with explicit scope limits, and ensure 100% citation metadata accuracy against parsed sources.
 
 ---
 
-## Runtime Paths & Budget Discipline
-Resolve `$SKILL_DIR` once before running commands:
+## Runtime Paths
+Resolve `$SKILL_DIR` automatically before invoking scripts:
 ```bash
-for cand in "${SKILL_DIR:-}" /skills/weekly-skill /skills/* "$HOME/.agents/skills/sci-intro-rw-writer" "$(pwd)/submission" "$(pwd)"; do
-  if [ -n "$cand" ] && [ -f "$cand/scripts/prepare_workspace.py" ]; then SKILL_DIR="$cand"; break; fi
-done
+SKILL_DIR="${SKILL_DIR:-/skills/weekly-skill}"
+[ -d "$SKILL_DIR/scripts" ] || SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
 mkdir -p /app/work /app/output
 ```
-- **Inputs**: `/input/case.json`, `/input/task.md` (or `./task.md`), and actual files under `/input/`. Read real extracted evidence — never guess from filenames or domain labels.
-- **Trigger Guard**: If `signals.is_non_writing_qa` is `true` (pure Q&A asking no writing, revising, organizing, or auditing), return an honest `not_applicable` status without inventing prose.
+- **Inputs**: `/input/case.json`, `/input/task.md` (or `./task.md`), and actual files under `/input/`. Never infer scientific facts from directory labels or filenames alone.
+- **Work**: `/app/work` (`case_plan.json`, `source_ledger.json`, `evidence_digest.md`, `section_payload_skeleton.json`, `section_payload.json`, `verification_report.json`).
+- **Outputs**: `/app/output/` (`result.json` with `case_id` + all `output_contract` fields, `introduction_and_related_work.md`, `related_work_matrix.md/.csv`, `evidence_and_citation_audit.md`, `provenance_map.json`, plus structured `.tex`/`.bib`/`.docx`/taxonomy previews when requested).
 
 ---
 
-## Streamlined 3-Step Execution Workflow
+## Streamlined 4-Step Workflow (Budget-Aware for 64 Requests)
 
 ### Step 1: One-Command Workspace Prep & Honest Partial Checkpoint
+Run `prepare_workspace.py` (which executes `inspect_case.py` -> `ingest_materials.py` -> `assemble_deliverables.py --checkpoint partial`):
 ```bash
 python3 -B "$SKILL_DIR/scripts/prepare_workspace.py" \
-  --input-dir /input --work-dir /app/work --out-dir /app/output
+  --input-dir /input \
+  --work-dir /app/work \
+  --out-dir /app/output
 ```
-Runs `inspect_case -> ingest_materials -> assemble_deliverables (--checkpoint partial)` in one step:
-- Produces `/app/work/case_plan.json`, `/app/work/source_ledger.json`, `/app/work/evidence_digest.md`, pre-populated `/app/work/section_payload_skeleton.json`, lossless `[locator]`-tagged files under `/app/work/extracted/`, and an early `/app/output/result.json`.
-- **Short-Circuit**: If `references_catalog` and `own_paper_evidence` are both empty (or all files failed parsing/decryption), do **not** fabricate citations or metrics — refine `section_payload.json` from the skeleton with `status: "insufficient_material"` and run Step 3.
+This single command:
+1. Parses `case_id`, `output_contract`, `signals.task_mode`, `language`, `citation_style`, `requested_formats`, and missing/corrupt files into `/app/work/case_plan.json`.
+2. Ingests `.bib`, `.ris`, `.json`, `.csv`/`.tsv`, `.md`, `.txt`, `.tex`, `.docx`, `.pdf`, and inline `case.json`/`task.md` materials into `/app/work/source_ledger.json` and `/app/work/evidence_digest.md`.
+3. Emits pre-grounded `/app/work/section_payload_skeleton.json` (with exact `case_id`, verified `references[]`, pre-detected `conflicts[]`, `author_confirmation_items[]`, and `uncertainty[]`) so you never re-type bibliographic metadata by hand.
+4. Saves an honest early `/app/output/result.json` partial checkpoint immediately.
 
-### Step 2: Read Digest & Author Prose + Payload
-1. Read `/app/work/evidence_digest.md` and `/app/work/section_payload_skeleton.json` (inspect raw source files or `/app/work/extracted/` only when verbatim quotes/details are needed).
-2. Write publication-ready prose cleanly to `/app/work/manuscript.md` (with `## Introduction`, `## Related Work` + `###` route subsections + concluding bridge paragraph, `## Research Gaps`, `## Contributions`) and save `/app/work/section_payload.json` (`"manuscript_file": "/app/work/manuscript.md"` plus explicit `research_background`, `related_work_groups[]`, `research_gaps[]`, and `contributions[]`):
-   - **Uniform Internal Anchors**: Cite works in prose as **`[R01]` / `[R1]` / `[R01, R02]`** — `assemble_deliverables.py` orders numeric bibliographies (`gbt7714`/`ieee_numeric`/`nature_numeric`) by **first appearance in prose** and renders `[R01]` uniformly into `[1]`, `[1], [2]`, `(Author, Year)`, or `\cite{key}` across `.md`, `.docx`, `.tex`, and `result.json`.
-   - **Honest Inline Markers**: Tag synthetic inferences `[作者判断]` / `[AUTHOR_JUDGMENT]`, and missing/conflicting items `[待作者确认: GAP-XX]` / `[AUTHOR_CONFIRM: GAP-XX]` matched 1-to-1 in `author_confirmation_items[]`.
-   - **Lossless Auto-Hydration**: `references[]` (with `field_provenance`), `conflicts[]`, `comparison_matrix[]`, `author_confirmation_items[]`, and `claim_citation_map[]` (with verbatim `evidence_quote` + `[file:pX_LY]` locators) deterministically auto-hydrate from `source_ledger.json`, `/app/work/extracted/`, and `related_work_groups[]` when omitted — focus tokens on high-craft writing and concrete `related_work_groups[]`, `research_gaps[]`, and `contributions[]`.
-   - **Custom Contracts**: Populate `contract_overrides` only for custom `output_contract` fields not mapped automatically by semantic roles.
+*(Individual stage scripts `inspect_case.py`, `ingest_materials.py`, and `assemble_deliverables.py` remain independently callable if custom debugging is needed.)*
+- **Empty/Unreadable Short-Circuit**: If `references_catalog` and `own_paper_evidence` are both empty (or all files failed decryption/parsing), do **not** invent citations or metrics. Consult `$SKILL_DIR/resources/edge_cases_and_fallbacks.md`, complete `/app/work/section_payload.json` from the skeleton with `status: "insufficient_material"`, verify, and assemble.
 
-### Step 3: One-Command Verify & Final Assembly
+### Step 2: Read Digest & Complete `/app/work/section_payload.json`
+Read `/app/work/evidence_digest.md` and `/app/work/section_payload_skeleton.json` (inspect raw source files only when verbatim quotes/details are needed; consult `$SKILL_DIR/resources/payload_schema.json` and `$SKILL_DIR/resources/templates/intro_rw_template.md` only if field rules are unclear).
+Edit/complete the skeleton and save as `/app/work/section_payload.json`:
+1. **`manuscript_markdown`**: Publication-ready text matching requested `signals.task_mode`, `language`, audience, and citation format (`[R01]` / `\cite{key}` / author-year per style).
+   - For full `draft_intro_rw` / `revise_and_strengthen` / `bilingual_writing`: cover Background (`立得住`), Taxonomic Related Work (`分得清`, 2–4 routes), Gaps (`说得实`), and Contributions (`对得上`).
+   - For focused `organize_related_work` / `fill_and_audit_citations` / `align_contributions`: prioritize the exact requested deliverables without padding unrequested sections; still anchor every claim and citation.
+   - Mark synthetic inferences inline with `[作者判断]` / `[AUTHOR_JUDGMENT]`, and missing metadata/conflicts/unverified claims inline with `[待作者确认: GAP-XX]` / `[AUTHOR_CONFIRM: GAP-XX]`.
+2. **Keep Pre-Grounded Metadata Intact**: Retain `references[]`, `conflicts[]`, and `pre_gaps` from `section_payload_skeleton.json` (updating `formatted_citation` and `verification_status` only per schema/conflicts) so `METADATA_YEAR_MISMATCH` never triggers.
+3. **`contract_overrides`**: Supply explicit values only if `case_plan.json` lists custom `output_contract` fields not automatically covered by semantic roles.
+
+### Step 3: Mode-Aware Mechanical Verification & Self-Correction Loop
 ```bash
-python3 -B "$SKILL_DIR/scripts/finalize_workspace.py" \
-  --work-dir /app/work --out-dir /app/output
+python3 -B "$SKILL_DIR/scripts/verify_intro_rw.py" \
+  --payload /app/work/section_payload.json \
+  --ledger /app/work/source_ledger.json \
+  --case-plan /app/work/case_plan.json \
+  --out /app/work/verification_report.json
 ```
-- When `verify_intro_rw.py` passes (`error_count == 0`), it writes all final verified deliverables (`result.json` with `status: "completed"`, `introduction_and_related_work.md`, `related_work_matrix.md/.csv`, `evidence_and_citation_audit.md` with Field-Level Metadata Provenance + verbatim claim quotes, `provenance_map.json`, plus `.tex`/`.bib`/`.docx`/diagram previews when requested).
-- If `verify_intro_rw.py` flags any blocking errors (`error_count > 0`), inspect `/app/work/verification_report.json`, fix the cited errors in `/app/work/manuscript.md` or `/app/work/section_payload.json`, and re-run `finalize_workspace.py` until `error_count == 0` (at most 2 repair passes).
+If exit code is non-zero (`error_count > 0`), inspect `/app/work/verification_report.json`, fix every blocking error (`UNRESOLVED_INLINE_CITATION`, `FABRICATED_REFERENCE`, `METADATA_YEAR_MISMATCH`, `UNBACKED_RESEARCH_GAP`, `UNALIGNED_CONTRIBUTION`, `UNGROUNDED_METRIC`, `UNDISCLOSED_CONFLICT`, `ORPHAN_INLINE_GAP`, etc.) and re-run until `"passed": true`. Fix high-value warnings (`HOLLOW_CLICHE_OPENING`, `CITATION_DUMP`, `CONTRIBUTION_OVERCLAIM`).
+
+### Step 4: Assemble Final Verified Deliverables
+```bash
+python3 -B "$SKILL_DIR/scripts/assemble_deliverables.py" \
+  --case-plan /app/work/case_plan.json \
+  --ledger /app/work/source_ledger.json \
+  --payload /app/work/section_payload.json \
+  --verification /app/work/verification_report.json \
+  --checkpoint final \
+  --out-dir /app/output
+```
+Confirm `/app/output/result.json` contains `case_id`, every `output_contract` key, honest `status`, `sources`, `uncertainty`, and `change_records`, alongside editable Markdown / structured `.tex` / `.bib` / `.docx` / PNG previews.
