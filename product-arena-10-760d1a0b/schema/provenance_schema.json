@@ -1,0 +1,19 @@
+{
+  "schema_version": "2.1.0-fused",
+  "id_policy": "monotonic_deterministic_preserved_on_incremental_add",
+  "entity_types": ["Researcher", "Material", "Method", "Task", "Metric", "Claim"],
+  "relation_types": ["INSTANCE_OF", "MEASURES", "OUTPERFORMS", "CONTRADICTS", "HYPOTHESIZES", "USES", "COMPARES"],
+  "conflict_classes": [
+    "homonym_acronym_collision",
+    "condition_mismatch_non_merge",
+    "numeric_metric_conflict",
+    "explicit_text_contradiction"
+  ],
+  "provenance_checks": [
+    "exact_quote_substring_match",
+    "valid_source_and_jats_paragraph_id",
+    "no_root_metadata_bleed_to_secondary",
+    "no_fabricated_pdf_page_numbers",
+    "material_index_consistency"
+  ]
+}
