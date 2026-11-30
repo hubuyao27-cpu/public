@@ -1,0 +1,13 @@
+rules:
+  - id: lr_mismatch
+    description: Flag when draft learning rate differs from config/log ground truth.
+    severity: high
+  - id: batch_size_oom_conflict
+    description: Flag when draft batch size caused OOM in run logs.
+    severity: critical
+  - id: single_seed_significance
+    description: Flag p-value or statistical significance claims when N=1 seed.
+    severity: critical
+  - id: split_ratio_mismatch
+    description: Flag when draft train/val/test split differs from dataset_info.
+    severity: high
