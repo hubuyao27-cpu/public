@@ -1,116 +1,46 @@
 ---
-name: sci-figure-text-bilingual
-description: >
-  Scientific figure text correction, scientific symbol/formula refinement, long-title reflow,
-  element deletion, and EN-ZH bilingual/Chinese figure typography using hybrid deterministic
-  SVG/solid-box typesetting and image-editing models with Unicode/glyph guards and anti-swap QC.
+name: label-proof
+description: 依据指定标签和中英对照表，更正科研图中的文字、数值与符号，为中文、英文或双语标签自动换行和排版，逐项核对源图、输出和非目标区域。适用于可定位文本的静态 SVG 或明确授权的纯色 PNG 标签区。
 ---
 
-# Scientific Figure Text Correction & EN-ZH Bilingual Typography (`sci-figure-text-bilingual`)
+# Label Proof · 图稿标签校对
 
-Fix typos, acronyms, units, formulas, long titles, deletions, and Chinese/English/bilingual labels in scientific figures with exact textual/Unicode fidelity, clean typography, per-ID anti-swap verification, and zero non-target drift.
+## 接手案例
 
-## Non-Negotiable Rules
-1. **Language Lock**: Follow the exact target language version (`en`, `zh`, or `bilingual`) in `/input/task.md` and `/input/capability_scope.json`. Never translate an English figure into Chinese merely because `task.md` is written in Chinese, and never generate extra unrequested language versions.
-2. **Terminology & Unicode Fidelity**: Apply `/input/terms.json` verbatim. Preserve every qualifier, unit, subscript/superscript, and exact Unicode codepoint—never silently substitute lookalikes such as `μ` (`U+03BC`) vs `µ` (`U+00B5`), `−` (`U+2212`) vs `-` (`U+002D`), or `°` (`U+00B0`) vs `º` (`U+00BA`).
-3. **Preserve Non-Target Graphics & Anti-Swap**: Keep layout, canvas ratio, colors, arrows, connectors, and untouched labels intact. Verify each edited label individually against its own location/ID so labels are never swapped.
-4. **Honest Deliverables & Early Checkpoint**: Produce real `/app/output/` artifacts matching `/input/case.json` `output_contract`. Save a valid draft before step 45 and record honest verification methods and `uncertainty` in `/app/output/labels_check.json` and `/app/output/result.json`.
+1. 读真实的 `/input/case.json`、任务说明 `task.md`、原图、标签表及运行环境提供的资源清单。列出实际要求的版本、文件名、画布、字体、字号、目标对象、允许修改范围和原始 `output_contract`。逐项定位来源。输入语言与交付语言分开处理。
+2. 对照原图逐字核对 `before`。仅取给定目标文本，保留限定语、数字、空格、大小写、正负号、希腊字母、上下标和单位。例如 μ 与 µ、− 与 - 可能显示相似，禁止自行替换。位置或翻译有冲突时，记录具体冲突和缺少的依据，停止该项。禁止按文意补数、猜术语、凭空补标签。
+3. 本工具处理明确授权的标签框。框必须覆盖旧字，留出边距，不能跨箭头、刻度、图例符号、邻近标签或关系线。可编辑 SVG 首选直接替换文字。PNG 需检查完整标签区，边缘纯色不足以证明内部没有图形。除已确认纯色文字区外，禁止矩形擦除。复杂底图按下文的模型步骤另行处理。
+4. 将案例映射为 [本地输入约定](references/format.md)，保留原始 `case_id`。未知字段由实际案例决定，不要套用示例字段。表格来源写到每项的 `evidence`，例如文件、行、列或对象编号。只准备要求的语言版本。
 
-## Skill Root & Directories
+## 运行
+
+本地从 Skill 根目录启动。需要 Python 3.10+、Pillow、fontTools、lxml、Fontconfig、指定字体，SVG 示例还需 Inkscape。详见输入约定中的安装及版本。
+
 ```bash
-SKILL_DIR="${SKILL_DIR:-/skills/weekly-skill}"
-[ -d "$SKILL_DIR/scripts" ] || SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
-mkdir -p /app/work/qc /app/output
+python3 scripts/labelproof.py examples/case.json ../demo
+python3 tests/verify.py
 ```
 
----
+平台安装路径为 `/skills/weekly-skill`。如实际输入结构与本工具一致，可直接运行第一条。否则在 `/app/work` 将实际材料逐项映射到 plan.json，运行第二条。两条选其一，输出目录需无同名文件。任务说明位置变化时传 `--task 实际路径`。
 
-## 5-Step Workflow
-
-### Step 1: Inspect Case Contract, Source Kind, Fonts & Resources
-Run `inspect_case.py` first (supports both `.png`/raster and `.svg`, safely redacting secrets):
 ```bash
-python3 "$SKILL_DIR/scripts/inspect_case.py" \
-  --case /input/case.json --task /input/task.md --input-dir /input \
-  --out /app/work/case_brief.json
-```
-Check `/app/work/case_brief.json`:
-- `case_id` and every field/path in `output_contract` (`figure.png`, `labels_check.json`, or `figure.svg` if specified).
-- `source_kind` (`svg` vs `raster`) and `recommended_strategy`.
-- `unicode_risks` and `font_glyph_probe` (missing glyphs or confusable symbols).
-- Image-editing resource in `resources_yaml_found` (`environment/resources.yaml`).
-
-### Step 2: Build Deterministic Edit Plan, Unicode Guard & Prompt Draft
-```bash
-python3 "$SKILL_DIR/scripts/build_prompt_plan.py" \
-  --brief /app/work/case_brief.json \
-  --rules "$SKILL_DIR/resources/editing_rules.json" \
-  --out-prompt /app/work/prompt_draft.md \
-  --out-labels-tpl /app/work/labels_check_template.json
-```
-Read `/app/work/prompt_draft.md` for the verbatim `terms.json` mapping, wrap hints (never breaking `number + unit`, `p < 0.05`, or chemical formulas), and **Unicode Homoglyph & Font-Glyph Guard** (`U+XXXX` codepoints).
-
-### Step 3: Execute Optimal Edit Route (Deterministic Fast-Path or Image Model + Pixel-Lock)
-
-Choose the cleanest route supported by the case inputs and `task.md`:
-
-- **Route A — Static SVG Deterministic Fast Path** (when `source_kind` is `svg` and `svg_fast_path_ready` is `true`):
-  Create `/app/work/plan.json` mapping each `<text>` `id`, `before`, pixel `box: [x,y,w,h]`, `fill`, `font`, and target text, then run:
-  ```bash
-  python3 "$SKILL_DIR/scripts/deterministic_edit.py" svg \
-    --case /input/case.json --plan /app/work/plan.json --out-dir /app/work/det_svg
-  ```
-  This verifies original positions (preventing box swaps), checks `fc-match` + `fontTools` glyph coverage, runs DP line wrapping inside `[min_size, max_size]`, verifies untouched SVG XML byte-for-byte, renders `figure.png`, and checks `outside_changed_pixels == 0` and line spacing. If Inkscape/rsvg-convert is unavailable or SVG uses unsupported transforms, fall back cleanly to Route C.
-
-- **Route B — Verified Solid-Box PNG Deterministic Typesetting** (for flowchart/diagram labels inside confirmed uniform solid-color boxes, when `task.md` permits deterministic editing):
-  1. Probe candidate boxes and hex colors:
-     ```bash
-     python3 "$SKILL_DIR/scripts/deterministic_edit.py" probe-boxes \
-       --image /input/original.png --out /app/work/probed_boxes.json
-     ```
-  2. Visually confirm each target box `[x, y, w, h]` contains **only** the old label on a uniform `#RRGGBB` fill with zero crossing arrows/lines (`"confirmed_text_only": true`), write `/app/work/plan.json`, and run:
-     ```bash
-     python3 "$SKILL_DIR/scripts/deterministic_edit.py" png-boxes \
-       --plan /app/work/plan.json --out-dir /app/work/det_png
-     ```
-     This guarantees 0% spelling/CJK stroke errors and 0 outside pixel drift. If any box fails `unsafe_background` or `missing_glyph`, switch that case/region to Route C.
-
-- **Route C — Image-Editing Model (Primary Path for Complex/Textured PNGs & Deletions)**:
-  Invoke the image-editing tool declared in `environment/resources.yaml`, passing `/input/original.png` and the structured prompt from Step 2 (include exact codepoints for confusable symbols, character-by-character spelling for acronyms, balanced wrap plan, and strict non-target preservation). Save to `/app/work/round1_figure.png`.
-  - **Hybrid Refinement Options**:
-    - *Outside-Pixel Lock*: If the edited figure has exact target edits inside known boxes/ROIs (`--plan` or `--rois`) and aligns geometrically with `original.png`, eliminate collateral background drift via:
-      ```bash
-      python3 "$SKILL_DIR/scripts/deterministic_edit.py" lock-outside \
-        --original /input/original.png --candidate /app/work/round1_figure.png \
-        --rois "x0,y0,x1,y1;..." --out /app/work/round1_locked.png
-      ```
-    - *Background-Repair + Deterministic Overlay*: For stubborn CJK/formula spelling on non-solid backgrounds, instruct the image model to **only remove the old text and restore background** (`/app/work/blank.png`), then overlay exact typography via `deterministic_edit.py png-boxes --blank-image /app/work/blank.png --lock-outside`.
-
-### Step 4: Visual QC, Per-Box Anti-Swap Check & Targeted Retry (Max 2 Retries)
-Run non-blocking visual QC (pass `--plan /app/work/plan.json` whenever box coordinates exist to enable per-ID anti-swap, border-clipping, and contrast checks):
-```bash
-python3 "$SKILL_DIR/scripts/visual_qc.py" \
-  --original /input/original.png --candidate /app/work/round1_figure.png \
-  --out-dir /app/work/qc --mode auto
-```
-Inspect `/app/work/qc/qc_report.json`, `/app/work/qc/qc_compare.png`, and `/app/work/qc/qc_crops.png`:
-1. Exact spelling, numbers, units, and Unicode codepoints (`μ` vs `µ`, `−` vs `-`).
-2. Strict language lock (zero unintended EN/ZH leakage).
-3. Clean line breaks, font hierarchy, zero overflow/collision, readable contrast.
-4. Zero swapped boxes and intact non-target arrows/colors/labels.
-
-If defective, regenerate from `/input/original.png` (at most 2 targeted retries) or apply `lock-outside` / hybrid overlay. Copy verified best image to `/app/output/figure.png` (and `figure.svg` if SVG contract requires it) early to guard against step limits.
-
-### Step 5: Write `labels_check.json`, `result.json` & Run Advisory Audit
-1. Populate `/app/output/labels_check.json` (follow any explicit schema in `task.md`, otherwise fill `/app/work/labels_check_template.json` honestly for every target/preserved item).
-2. Write `/app/output/result.json` with exact `case_id`, all `output_contract` paths/fields, `status`, `model_used`, `iterations`, and honest `uncertainty`.
-3. Run advisory audit until `"passed": true`:
-```bash
-python3 "$SKILL_DIR/scripts/audit_output.py" \
-  --result /app/output/result.json --case /input/case.json \
-  --out /app/work/audit_report.json
+python3 /skills/weekly-skill/scripts/labelproof.py /input/case.json /app/output
+python3 /skills/weekly-skill/scripts/labelproof.py /input/case.json /app/work/review --plan /app/work/plan.json
 ```
 
-## Edge Cases & Honesty
-- Missing `original.png`/`original.svg` or failing image-gen tool: never synthesize fake replacements; write honest `result.json` (`"status": "failed"` or `"partial"`) with exact diagnostics in `uncertainty`.
-- No OCR backend: inspect `qc_compare.png` and `qc_crops.png` visually (or record `"verification_method": "pixel_diff_and_geometry_qc"` honestly).
+提交结果前，按实际文件名和数量将已核验图稿、核对清单和结果放到 `/app/output`。多版本使用分别命名的工作目录，核验后统一汇入同一个 `result.json`。保留原始 `case_id`。输出契约的路径、类型、嵌套和必填字段逐项按案例复查；仅顶层字段校验通过不能证明已完全满足契约。不得用空值填充未完成工作后声称成功。
+
+## 案例要求生图模型时
+
+按环境资源清单选择实际提供的局部编辑接口。用原图和紧贴旧字的遮罩，按对象逐区编辑。保留原始像素尺寸，锁定遮罩外全部像素。将本段方括号替换成真实值后调用。
+
+> 仅处理 [对象与位置] 的旧字 [原文]，保留全部其他像素、线条、配色、图例、箭头和方向。目标版本为 [语言顺序]。文字必须逐字符使用 [完整目标文本]，字体 [字体与字号范围]，依照 [分行方案] 在框内留白。不要翻译、删节、增添说明或生成其他版本。若仅请求修复底图，则只去除旧字并恢复可证实的背景，不绘制新字。
+
+逐框复看真实输出，核对标签和遮罩外差分。模型改动背景时，只有边界和原图严格对齐且没有损害图形，才可从原图恢复外部像素。模型给出的文字有误时按给定表重新排版。对单独修复的无字底图，不把它伪装成含原标签的输入。保留原图与中间版本，按实际支持方式叠字并重新比对。模型不可用、复杂纹理无法确认或缺少可靠定位，说明限制并交付可核验部分；要求调用模型而未完成时标为部分完成。本地脚本只实现确定性排版与核验，不会自动调用外部模型。
+
+## 验收与失败处理
+
+- 逐项对比实际输出、原始标签表和 `labels.json`，包括原位置、符号、语言顺序、限定语、单位、字号和换行。放大查看 PNG，确认文字可见，缩回目标尺寸检查可读性。若输入仅给英文，禁止额外输出中文。
+- 复查实际输出尺寸和透明度，非目标 SVG 结构与区域外像素差须无变化。PNG 的逐字结果依赖输入对应关系与绘制记录，不能当作 OCR 识别结论。
+- 退出 0 表示本地检查完成，3 表示已有可审查文件而契约或可读性仍待复核，2 表示错误。按错误码检查字形、来源和框位置。空间不足只可在明确允许的区域移动、换行或使用许可字号，不得删字。每次重试使用空目录。
+- 如实记录缺少材料、无法判断、工具失败及未完成步骤。对未知契约返回部分结果，保留实际证据和不确定性。测试只覆盖自制样例。
