@@ -1,83 +1,40 @@
 {
-  "version": "1.1.0",
-  "description": "Deterministic typography, spacing, font fallback, and audit thresholds consumed directly by build_deck.py and audit_output.py.",
+  "version": "2.0.0",
   "typography_ladder_pt": {
-    "cover_title": { "default": 34, "steps": [34, 30, 26, 24], "min": 22 },
-    "cover_subtitle": { "default": 16, "steps": [16, 14], "min": 13 },
-    "section_title": { "default": 30, "steps": [30, 26, 24], "min": 20 },
-    "slide_title": { "default": 24, "steps": [24, 22, 20, 18], "min": 16 },
-    "body_l0": { "default": 17, "steps": [17, 16, 15, 14, 13, 12], "min": 12 },
-    "body_l1": { "default": 15, "steps": [15, 14, 13, 12, 11], "min": 11 },
-    "table_header": { "default": 13, "steps": [13, 12, 11, 10], "min": 10 },
-    "table_cell": { "default": 12, "steps": [12, 11, 10], "min": 10 },
-    "caption": { "default": 10, "steps": [10.5, 10, 9.5], "min": 9.5 },
-    "footer": { "default": 9.5, "steps": [10, 9.5, 9], "min": 9 }
+    "cover_title": {"default": 34, "steps": [34, 30, 26, 24], "min": 22},
+    "cover_subtitle": {"default": 16, "steps": [16, 14], "min": 13},
+    "section_title": {"default": 30, "steps": [30, 26, 24], "min": 20},
+    "slide_title": {"default": 24, "steps": [24, 22, 20, 18], "min": 16},
+    "body_l0": {"default": 17, "steps": [17, 16, 15, 14, 13, 12], "min": 12},
+    "body_l1": {"default": 15, "steps": [15, 14, 13, 12, 11], "min": 11},
+    "table_header": {"default": 13, "steps": [13, 12, 11, 10], "min": 10},
+    "table_cell": {"default": 12, "steps": [12, 11, 10], "min": 10},
+    "caption": {"default": 10, "steps": [10.5, 10, 9.5], "min": 9.5},
+    "footer": {"default": 9.5, "steps": [10, 9.5, 9], "min": 9}
   },
   "spacing": {
-    "line_spacing_default": 1.16,
-    "line_spacing_compact": 1.08,
-    "space_after_pt_l0": 4.5,
-    "space_after_pt_l1": 2.5,
-    "figure_gutter_in": 0.22,
-    "safe_margin_fallback_ratio": {
-      "left": 0.055,
-      "right": 0.055,
-      "top": 0.16,
-      "bottom": 0.085
-    }
+    "figure_gutter_in": 0.22
   },
   "font_fallbacks": {
-    "latin_sans": [
-      "Carlito",
-      "Liberation Sans",
-      "DejaVu Sans",
-      "Noto Sans",
-      "Calibri",
-      "Arial",
-      "Helvetica"
-    ],
-    "cjk_sans": [
-      "Noto Sans CJK SC",
-      "Noto Sans SC",
-      "Source Han Sans SC",
-      "WenQuanYi Zen Hei",
-      "WenQuanYi Micro Hei",
-      "Microsoft YaHei",
-      "PingFang SC",
-      "SimHei"
-    ],
+    "latin_sans": ["Carlito", "Liberation Sans", "DejaVu Sans", "Noto Sans", "Calibri", "Arial"],
+    "cjk_sans": ["Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Zen Hei", "Microsoft YaHei", "SimHei"],
     "metric_equivalents": {
       "Calibri": ["Carlito", "Liberation Sans", "DejaVu Sans", "Noto Sans"],
-      "Calibri Light": ["Carlito", "Liberation Sans", "Noto Sans", "DejaVu Sans"],
       "Arial": ["Liberation Sans", "DejaVu Sans", "Noto Sans", "Carlito"],
-      "Arial Narrow": ["Liberation Sans Narrow", "Liberation Sans", "Carlito", "DejaVu Sans"],
       "Helvetica": ["Liberation Sans", "DejaVu Sans", "Noto Sans"],
       "Times New Roman": ["Liberation Serif", "DejaVu Serif", "Caladea"],
       "Cambria": ["Caladea", "Liberation Serif", "DejaVu Serif"],
       "DengXian": ["Noto Sans CJK SC", "Noto Sans SC", "WenQuanYi Zen Hei"],
-      "等线": ["Noto Sans CJK SC", "Noto Sans SC", "WenQuanYi Zen Hei"],
-      "Microsoft YaHei": ["Noto Sans CJK SC", "WenQuanYi Zen Hei", "WenQuanYi Micro Hei"],
-      "微软雅黑": ["Noto Sans CJK SC", "WenQuanYi Zen Hei", "WenQuanYi Micro Hei"],
+      "Microsoft YaHei": ["Noto Sans CJK SC", "WenQuanYi Zen Hei"],
       "SimHei": ["Noto Sans CJK SC", "WenQuanYi Zen Hei"],
-      "黑体": ["Noto Sans CJK SC", "WenQuanYi Zen Hei"],
-      "SimSun": ["Noto Serif CJK SC", "Noto Sans CJK SC", "AR PL UMing CN"],
-      "宋体": ["Noto Serif CJK SC", "Noto Sans CJK SC", "AR PL UMing CN"],
-      "楷体": ["Noto Serif CJK SC", "Noto Sans CJK SC", "AR PL UKai CN"]
+      "SimSun": ["Noto Serif CJK SC", "Noto Sans CJK SC"]
     }
   },
   "audit_thresholds": {
-    "aspect_distortion_warn_pct": 3.0,
-    "aspect_distortion_error_pct": 6.0,
+    "aspect_distortion_warn_pct": 1.5,
     "out_of_bounds_tol_in": 0.06,
-    "overlap_area_warn_ratio": 0.05,
     "overlap_area_error_ratio": 0.15,
     "min_body_font_pt": 11.0,
-    "min_caption_font_pt": 9.0,
-    "min_wcag_contrast_ratio": 4.5,
-    "blank_slide_ink_ratio": 0.008,
-    "edge_bleed_margin_px": 4,
-    "edge_bleed_ink_fraction": 0.15,
-    "missing_image_std_threshold": 2.0,
-    "title_anchor_jitter_warn_in": 0.18
+    "min_wcag_contrast_ratio": 4.5
   }
 }

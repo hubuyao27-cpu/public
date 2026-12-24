@@ -1,455 +1,252 @@
 #!/usr/bin/env python3
-"""Inspect /input/ files, create read-only SHA-256 snapshots, and diagnose faults."""
-
+"""Inspect /input/ files, create immutable SHA-256 snapshots, run post-decode audits, and emit brief."""
 from __future__ import annotations
-
 import sys
-
 sys.dont_write_bytecode = True
-
-import argparse
-import importlib.util
-import re
-import shutil
+import argparse,importlib.util,re,shutil
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-
-SCRIPT_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(SCRIPT_DIR))
-
-from common import (  # noqa: E402
-    AMBIGUOUS_DOMAIN_TOKENS,
-    DEFAULT_MISSING_TOKENS,
-    atomic_write_json,
-    detect_encoding,
-    detect_mojibake,
-    load_table,
-    normalize_cell_text,
-    parse_censored_value,
-    parse_number_and_unit,
-    parse_output_contract,
-    read_json_safe,
-    sha256_file,
+from typing import Any,Dict,List,Optional
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from clean_engine import (
+  AMBIGUOUS_DOMAIN_TOKENS,DEFAULT_MISSING_TOKENS,atomic_write_json,atomic_write_text,
+  detect_encoding_with_audit,detect_mojibake,load_table,normalize_cell_text,
+  parse_censored_value,parse_interval,parse_mean_sd,parse_number_and_unit,read_json_safe,sha256_file,
 )
-
-
-TABLE_EXTS = {".csv", ".tsv", ".xlsx", ".xlsm"}
-BINARY_EXTS = {
-    ".xlsx", ".xlsm", ".xls", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp",
-    ".zip", ".gz", ".tar", ".docx", ".pptx", ".parquet", ".sqlite", ".db",
-}
-MAX_DICT_KEYS = 20
-MAX_RAGGED_SHOWN = 20
-MAX_EXCEL_SHEETS = 10
-DECIMAL_COMMA_RE = re.compile(r"^[+-]?(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+),\d{1,4}(?:\s*[A-Za-zμµ%°/·\-]+)?$")
-EN_THOUSANDS_INT_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\s*[A-Za-zμµ%°/·\-]+)?$")
-
-
-def classify_input_file(path: Path) -> str:
-    name = path.name.lower()
-    ext = path.suffix.lower()
-    if name == "case.json":
-        return "case_meta"
-    if name == "task.md":
-        return "task_prompt"
-    if any(k in name for k in ("dict", "schema", "glossary", "field", "字典")):
-        return "dictionary" if ext not in TABLE_EXTS else "data_table_or_dictionary"
-    if any(k in name for k in ("rule", "qc", "unit", "workorder", "order", "规则", "工单")):
-        return "rules_or_workorder" if ext not in TABLE_EXTS else "data_table_or_rules"
-    if ext in TABLE_EXTS:
-        return "data_table"
-    if ext == ".json":
-        return "json_asset"
-    if ext in BINARY_EXTS:
-        return "binary_asset"
-    return "other_doc"
-
-
-def _cap_counter(counts: Dict[str, int], limit: int = MAX_DICT_KEYS) -> Dict[str, int]:
-    if len(counts) <= limit:
-        return counts
-    ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-    capped = dict(ordered[:limit])
-    capped["__other_unique_keys__"] = len(ordered) - limit
-    return capped
-
-
-def discover_resources_yaml(extra_roots: List[Path]) -> List[Dict[str, Any]]:
-    candidates: List[Path] = [
-        Path("environment/resources.yaml"),
-        Path("environment/resources.yml"),
-        Path("/app/environment/resources.yaml"),
-        Path("/app/environment/resources.yml"),
-        Path("/input/environment/resources.yaml"),
-        Path("/environment/resources.yaml"),
-    ]
-    for root in extra_roots:
-        candidates.append(root / "environment" / "resources.yaml")
-        candidates.append(root / "resources.yaml")
-    found: List[Dict[str, Any]] = []
-    seen = set()
-    for cand in candidates:
-        try:
-            if cand.exists() and cand.is_file():
-                key = str(cand.resolve())
-                if key in seen:
-                    continue
-                seen.add(key)
-                _, text, _ = detect_encoding(cand.read_bytes())
-                found.append({"path": str(cand), "bytes": cand.stat().st_size, "preview": text[:2000]})
-        except Exception:
-            continue
-    return found
-
-
-def probe_runtime_capabilities() -> Dict[str, Any]:
-    mods = ["openpyxl", "pandas", "numpy", "scipy", "xlrd", "yaml", "chardet"]
-    return {
-        "python_version": sys.version.split()[0],
-        "python_modules": {m: (importlib.util.find_spec(m) is not None) for m in mods},
-    }
-
-
-def _profile_loaded_table(path: Path, info: Dict[str, Any], sheet_name: Optional[str] = None) -> Dict[str, Any]:
-    headers = info["headers"]
-    rows = info["rows"]
-    col_profiles: List[Dict[str, Any]] = []
-
-    seen_rows = set()
-    exact_dup_count = 0
+TABLE_EXTS={".csv",".tsv",".xlsx",".xlsm"}
+BINARY_EXTS={".xlsx",".xlsm",".xls",".pdf",".png",".jpg",".jpeg",".gif",".webp",".zip",".gz",".tar",".docx",".pptx",".parquet",".sqlite",".db"}
+DEC_COMMA_RE=re.compile(r"^[+-]?(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+),\d{1,4}(?:\s*[A-Za-zμµ%°/·\-]+)?$")
+EN_THOUS_RE=re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\s*[A-Za-zμµ%°/·\-]+)?$")
+def parse_output_contract(case_data:Optional[Dict[str,Any]])->Dict[str,Dict[str,Any]]:
+  """Normalize Harbor case.json output_contract (dict/list/JSON Schema/nested containers/sibling keys)."""
+  if not isinstance(case_data,dict) or not case_data.get("output_contract"):return{}
+  out:Dict[str,Dict[str,Any]]={}
+  pext=(".csv",".tsv",".md",".json",".txt",".jsonl",".xlsx")
+  skip={"description","notes","version","title","type","$schema","additionalProperties"}
+  cont={"fields","files","outputs","deliverables","result_fields","properties","schema","required_files","required_fields","required"}
+  is_p=lambda v:v.lower().endswith(pext) or "/" in v or "\\" in v
+  def _add(nm:str,sp:Any,dr:bool=True)->None:
+    if not nm or nm in skip:return
+    if isinstance(sp,dict):
+      v=sp.get("value") or sp.get("path") or sp.get("filename")
+      rt=str(sp.get("type") or "").lower()
+      out[nm]={"type":"path" if rt in("path","file","filepath","file_path") else (rt or("path" if isinstance(v,str) and is_p(v) else "string")),"value":v,"required":bool(sp.get("required",dr))}
+    elif isinstance(sp,str):
+      ip=is_p(sp);out[nm]={"type":"path" if ip else "string","value":sp if ip else None,"required":dr}
+  def _req(nm:str,fp:bool=False)->None:
+    if not nm or nm in skip:return
+    tgt=nm if(not fp or nm in out) else (Path(nm).stem or nm)
+    if tgt in out:
+      out[tgt]["required"]=True
+      if fp:out[tgt]["type"],out[tgt]["value"]="path",out[tgt].get("value") or nm
+    else:
+      ip=fp or is_p(nm);out[tgt]={"type":"path" if ip else "string","value":nm if ip else None,"required":True}
+  def _walk(obj:Any)->None:
+    if isinstance(obj,list):
+      for i,it in enumerate(obj):
+        if isinstance(it, dict): _add(str(it.get("name") or it.get("key") or it.get("field") or (Path(it["path"]).stem if isinstance(it.get("path"), str) else f"field_{i}")), it)
+        elif isinstance(it,str):_req(it,is_p(it))
+      return
+    if not isinstance(obj,dict):return
+    if isinstance(obj.get("schema"),dict):_walk(obj["schema"])
+    if isinstance(obj.get("properties"),dict):
+      rl=obj.get("required") if isinstance(obj.get("required"),list) else None
+      for k,v in obj["properties"].items():_add(str(k),v,rl is None)
+    for ck in("fields","files","outputs","deliverables","result_fields"):
+      sub=obj.get(ck)
+      if isinstance(sub,dict):
+        if any(k in cont for k in sub):_walk(sub)
+        else:
+          for k,v in sub.items():
+            if isinstance(v,dict) and not any(x in v for x in("type","value","path","filename","required")) and any(isinstance(vv,(str,dict,list)) for vv in v.values()):_walk(v)
+            else:_add(str(k),v)
+      elif isinstance(sub,list):
+        for i,it in enumerate(sub):
+          if isinstance(it, dict): _add(str(it.get("name") or it.get("key") or it.get("field") or (Path(it["path"]).stem if isinstance(it.get("path"), str) else f"file_{i}")), it)
+          elif isinstance(it,str):_req(it,ck=="files" or is_p(it))
+    for fn in(obj.get("required_files") or[]):
+      if isinstance(fn,str):_req(fn,True)
+    for rk in("required_fields","required"):
+      for fn in(obj.get(rk) or[]):
+        if isinstance(fn,str):_req(fn,False)
+    for k,v in obj.items():
+      if k not in cont and k not in skip:_add(str(k),v)
+  _walk(case_data["output_contract"])
+  return out
+def classify_file(p:Path)->str:
+  nm,ext=p.name.lower(),p.suffix.lower()
+  if nm=="case.json":return "case_meta"
+  if nm=="task.md":return "task_prompt"
+  if any(k in nm for k in("dict","schema","glossary","field","字典")):return "dictionary" if ext not in TABLE_EXTS else "data_table_or_dictionary"
+  if any(k in nm for k in("rule","qc","unit","workorder","order","规则","工单")):return "rules_or_workorder" if ext not in TABLE_EXTS else "data_table_or_rules"
+  return "data_table" if ext in TABLE_EXTS else ("json_asset" if ext==".json" else ("binary_asset" if ext in BINARY_EXTS else "other_doc"))
+def _cap(d:Dict[str,int],lim:int=20)->Dict[str,int]:
+  if len(d)<=lim:return d
+  od=sorted(d.items(),key=lambda kv:(-kv[1],kv[0]))
+  out=dict(od[:lim]);out["__other_unique_keys__"]=len(od)-lim;return out
+def _profile_table(p:Path,info:Dict[str,Any],sheet:Optional[str]=None)->Dict[str,Any]:
+  hdrs,rows=info["headers"],info["rows"]
+  seen,edups=set(),0
+  for r in rows:
+    k=tuple(normalize_cell_text(c) for c in r)
+    if k in seen:edups+=1
+    else:seen.add(k)
+  cols=[]
+  for ci,h in enumerate(hdrs):
+    ne=zc=nc=bl=au=msd=iv=inv=um=mj=dc=0
+    mh:Dict[str,int]={};iu:Dict[str,int]={};amb:Dict[str,int]={};smp:List[str]=[]
     for r in rows:
-        key = tuple(normalize_cell_text(c) for c in r)
-        if key in seen_rows:
-            exact_dup_count += 1
-        else:
-            seen_rows.add(key)
-
-    for col_idx, h in enumerate(headers):
-        non_empty = 0
-        zero_count = 0
-        numeric_count = 0
-        below_lod_count = 0
-        above_uloq_count = 0
-        missing_token_hits: Dict[str, int] = {}
-        inline_units: Dict[str, int] = {}
-        sample_values: List[str] = []
-        invisible_char_hits = 0
-        unicode_minus_hits = 0
-        mojibake_hits = 0
-        decimal_comma_hits = 0
-        ambiguous_hits: Dict[str, int] = {}
-
-        for row in rows:
-            raw = row[col_idx] if col_idx < len(row) else ""
-            if any(ch in raw for ch in ("\ufeff", "\u200b", "\u200c", "\u200d", "\u00a0", "\u3000", "\x00")):
-                invisible_char_hits += 1
-            if "\u2212" in raw or "\u2013" in raw:
-                unicode_minus_hits += 1
-            if detect_mojibake(raw):
-                mojibake_hits += 1
-
-            norm = normalize_cell_text(raw)
-            low = norm.lower()
-            if len(sample_values) < 5 and norm and norm not in sample_values:
-                sample_values.append(norm[:80])
-            if norm in AMBIGUOUS_DOMAIN_TOKENS:
-                ambiguous_hits[norm] = ambiguous_hits.get(norm, 0) + 1
-            if not norm:
-                missing_token_hits["<blank>"] = missing_token_hits.get("<blank>", 0) + 1
-                continue
-            non_empty += 1
-            if low in DEFAULT_MISSING_TOKENS:
-                missing_token_hits[norm] = missing_token_hits.get(norm, 0) + 1
-                continue
-            cens = parse_censored_value(norm, decimal_comma=False)
-            if cens is not None:
-                if cens[0] == "below_lod":
-                    below_lod_count += 1
-                    missing_token_hits["<LOD_pattern>"] = missing_token_hits.get("<LOD_pattern>", 0) + 1
-                else:
-                    above_uloq_count += 1
-                    missing_token_hits[">ULOQ_pattern>"] = missing_token_hits.get(">ULOQ_pattern>", 0) + 1
-                continue
-            if DECIMAL_COMMA_RE.match(norm) and not EN_THOUSANDS_INT_RE.match(norm):
-                decimal_comma_hits += 1
-            dec, unit, _ = parse_number_and_unit(norm, require_known_unit=True)
-            if dec is not None:
-                numeric_count += 1
-                if dec == 0:
-                    zero_count += 1
-                if unit:
-                    inline_units[unit] = inline_units.get(unit, 0) + 1
-
-        col_entry: Dict[str, Any] = {
-            "column": h,
-            "total_rows": len(rows),
-            "non_empty": non_empty,
-            "numeric_parseable": numeric_count,
-            "literal_zero_count": zero_count,
-            "below_lod_count": below_lod_count,
-            "above_uloq_count": above_uloq_count,
-            "missing_token_hits": _cap_counter(missing_token_hits),
-            "inline_units": _cap_counter(inline_units),
-            "invisible_char_hits": invisible_char_hits,
-            "samples": sample_values,
-        }
-        if unicode_minus_hits:
-            col_entry["unicode_minus_hits"] = unicode_minus_hits
-        if mojibake_hits:
-            col_entry["mojibake_hits"] = mojibake_hits
-        if decimal_comma_hits:
-            col_entry["decimal_comma_candidates"] = decimal_comma_hits
-        if ambiguous_hits:
-            col_entry["ambiguous_domain_tokens"] = _cap_counter(ambiguous_hits)
-        col_profiles.append(col_entry)
-
-    result: Dict[str, Any] = {
-        "file": path.name,
-        "encoding": info["encoding"],
-        "delimiter": info["delimiter"],
-        "row_count": len(rows),
-        "col_count": len(headers),
-        "headers": headers,
-        "exact_duplicate_row_count": exact_dup_count,
-        "ragged_row_total": len(info["ragged_rows"]),
-        "ragged_rows": info["ragged_rows"][:MAX_RAGGED_SHOWN],
-        "warnings": info["warnings"][:30],
-        "columns": col_profiles,
-    }
-    if sheet_name:
-        result["sheet_name"] = sheet_name
-    if info.get("sheet_names"):
-        result["sheet_names"] = info["sheet_names"]
-    if info.get("skipped_preamble_rows"):
-        result["skipped_preamble_rows"] = info["skipped_preamble_rows"]
-    return result
-
-
-def profile_table_file(path: Path) -> List[Dict[str, Any]]:
-    suffix = path.suffix.lower()
-    if suffix in (".xlsx", ".xlsm"):
-        first = load_table(path)
-        sheets = first.get("sheet_names") or []
-        results = [_profile_loaded_table(path, first, sheet_name=(sheets[0] if sheets else None))]
-        for sname in sheets[1:MAX_EXCEL_SHEETS]:
-            info = load_table(path, sheet_name=sname)
-            results.append(_profile_loaded_table(path, info, sheet_name=sname))
-        return results
-    info = load_table(path)
-    return [_profile_loaded_table(path, info)]
-
-
-def _looks_like_delimited_table(text: str) -> bool:
-    lines = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")][:10]
-    if len(lines) < 2:
-        return False
-    for delim in ("\t", ",", ";", "|"):
-        counts = [ln.count(delim) for ln in lines]
-        if counts[0] >= 1 and sum(1 for c in counts if c == counts[0]) >= max(2, len(counts) - 1):
-            return True
-    return False
-
-
-def _read_text_snippet(path: Path, max_chars: int) -> Dict[str, Any]:
-    enc, text, warns = detect_encoding(path.read_bytes())
-    truncated = len(text) > max_chars
-    return {
-        "encoding": enc,
-        "total_chars": len(text),
-        "truncated": truncated,
-        "warnings": warns,
-        "text": text[:max_chars] + ("\n...[truncated; read full file directly]" if truncated else ""),
-    }
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Inspect /input/ files and create immutable snapshots.")
-    ap.add_argument("--input-dir", default="/input", help="Input directory path")
-    ap.add_argument("--work-dir", default="/app/work", help="Working directory path")
-    ap.add_argument("--case", default="", help="Optional explicit path to case.json")
-    ap.add_argument("--task", default="", help="Optional explicit path to task.md")
-    args = ap.parse_args()
-
-    input_dir = Path(args.input_dir)
-    work_dir = Path(args.work_dir)
-    snap_dir = work_dir / "snapshots"
-    snap_dir.mkdir(parents=True, exist_ok=True)
-
-    if not input_dir.exists():
-        atomic_write_json(work_dir / "case_profile.json", {"status": "error", "error": f"missing_input_dir:{input_dir}"})
-        print(f"ERROR: input directory not found: {input_dir}")
-        return 1
-
-    all_files = sorted([p for p in input_dir.rglob("*") if p.is_file()])
-    snapshots: List[Dict[str, Any]] = []
-    unreadable_files: List[Dict[str, str]] = []
-    tables: List[Dict[str, Any]] = []
-    meta_snippets: Dict[str, Any] = {}
-    case_id = "UNKNOWN_CASE"
-    case_data: Dict[str, Any] = {}
-    output_contract: Dict[str, Any] = {}
-    output_root = "/app/output"
-
-    if args.case and Path(args.case).exists():
-        try:
-            case_data = read_json_safe(Path(args.case))
-            case_id = str(case_data.get("case_id") or case_data.get("id") or case_id)
-            output_contract = parse_output_contract(case_data)
-            output_root = str(case_data.get("output_root") or output_root)
-            meta_snippets["case_json"] = case_data
-        except Exception as exc:
-            meta_snippets["case_json_error"] = str(exc)
-
-    if args.task and Path(args.task).exists():
-        try:
-            meta_snippets["task_md"] = _read_text_snippet(Path(args.task), max_chars=8000)
-        except Exception as exc:
-            meta_snippets["task_md_error"] = str(exc)
-
-    for p in all_files:
-        rel = p.relative_to(input_dir)
-        rel_str = str(rel).replace("\\", "/")
-        ext = p.suffix.lower()
-        kind = classify_input_file(p)
-        dst = snap_dir / rel
-
-        # Guard snapshot copy & hashing per file so one unreadable/permission-denied file never aborts inspection
-        try:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(p, dst)
-            fbytes = p.stat().st_size
-            fsha = sha256_file(p)
-            snapshots.append({
-                "relpath": rel_str,
-                "snapshot_path": str(dst),
-                "bytes": fbytes,
-                "sha256": fsha,
-                "kind": kind,
-            })
-        except OSError as exc:
-            unreadable_files.append({"relpath": rel_str, "kind": kind, "error": f"os_error:{exc}"})
-            snapshots.append({
-                "relpath": rel_str,
-                "snapshot_path": None,
-                "bytes": None,
-                "sha256": None,
-                "kind": kind,
-                "error": f"os_error:{exc}",
-            })
-            continue
-
-        # Always profile tabular formats regardless of filename keywords (e.g. data_dictionary.xlsx, field_measurements.csv)
-        if ext in TABLE_EXTS:
-            try:
-                tables.extend(profile_table_file(p))
-            except Exception as exc:
-                tables.append({"file": p.name, "relpath": rel_str, "error": str(exc)})
-            # Also note text preview only for non-binary tabular dictionary/rules files (CSV/TSV)
-            if kind in ("data_table_or_dictionary", "data_table_or_rules") and ext not in BINARY_EXTS:
-                try:
-                    meta_snippets[rel_str] = _read_text_snippet(p, max_chars=4000)
-                except Exception as exc:
-                    meta_snippets[f"{rel_str}_error"] = str(exc)
-            continue
-
-        # Never feed binary files (.pdf, .xls, .png, etc.) to the text snippet reader
-        if ext in BINARY_EXTS:
-            meta_snippets[rel_str] = {
-                "kind": kind,
-                "binary_asset": True,
-                "bytes": fbytes,
-                "note": "Binary file snapshotted; not previewed as UTF-8 text.",
-            }
-            continue
-
-        if p.name.lower() == "case.json" and "case_json" not in meta_snippets:
-            try:
-                case_data = read_json_safe(p)
-                case_id = str(case_data.get("case_id") or case_data.get("id") or case_id)
-                output_contract = parse_output_contract(case_data)
-                output_root = str(case_data.get("output_root") or output_root)
-                meta_snippets["case_json"] = case_data
-            except Exception as exc:
-                meta_snippets["case_json_error"] = str(exc)
-        elif p.name.lower() == "task.md" and "task_md" not in meta_snippets:
-            try:
-                meta_snippets["task_md"] = _read_text_snippet(p, max_chars=8000)
-            except Exception as exc:
-                meta_snippets["task_md_error"] = str(exc)
-        elif kind in ("dictionary", "rules_or_workorder", "json_asset"):
-            try:
-                if ext == ".json":
-                    obj = read_json_safe(p)
-                    is_tabular_json = False
-                    if isinstance(obj, list) and obj and isinstance(obj[0], dict):
-                        is_tabular_json = True
-                    elif isinstance(obj, dict):
-                        for key in ("rows", "records", "data", "items", "table"):
-                            val = obj.get(key)
-                            if isinstance(val, list) and val and isinstance(val[0], dict):
-                                is_tabular_json = True
-                                break
-                    if is_tabular_json and kind == "json_asset":
-                        tables.extend(profile_table_file(p))
-                    else:
-                        meta_snippets[rel_str] = obj
-                else:
-                    meta_snippets[rel_str] = _read_text_snippet(p, max_chars=6000)
-            except Exception as exc:
-                meta_snippets[f"{rel_str}_error"] = str(exc)
-        elif kind == "other_doc" and ext in (".txt", ".dat", ".md", ".yaml", ".yml"):
-            try:
-                _, text, _ = detect_encoding(p.read_bytes())
-                if ext in (".txt", ".dat") and _looks_like_delimited_table(text):
-                    tables.extend(profile_table_file(p))
-                else:
-                    meta_snippets[rel_str] = _read_text_snippet(p, max_chars=4000)
-            except Exception as exc:
-                meta_snippets[f"{rel_str}_error"] = str(exc)
-
-    resources_yaml = discover_resources_yaml([input_dir, Path.cwd()])
-    runtime_caps = probe_runtime_capabilities()
-
-    profile = {
-        "case_id": case_id,
-        "input_dir": str(input_dir),
-        "work_dir": str(work_dir),
-        "output_root": output_root,
-        "output_contract": output_contract,
-        "file_count": len(snapshots),
-        "snapshots": snapshots,
-        "unreadable_files": unreadable_files,
-        "tables": tables,
-        "docs_and_meta": meta_snippets,
-        "resources_yaml_found": resources_yaml,
-        "runtime_capabilities": runtime_caps,
-        "policy_reminder": "NEVER impute missing/invalid source values or infer population statistics. Verify ambiguous tokens (e.g. 'Na', 'None', '-999') against the data dictionary before blanking.",
-    }
-    atomic_write_json(work_dir / "case_profile.json", profile)
-
-    contract_keys = list(output_contract.keys())
-    print(f"case_id={case_id} | files={len(snapshots)} | tables={len(tables)} | unreadable={len(unreadable_files)} | output_contract={contract_keys}")
-    for u in unreadable_files:
-        print(f"  UNREADABLE {u['relpath']}: {u['error']}")
-    for t in tables:
-        if "error" in t:
-            print(f"  TABLE_ERR {t['file']}: {t['error']}")
-        else:
-            sheet_tag = f"[{t['sheet_name']}]" if t.get("sheet_name") else ""
-            ambig_cols = [
-                f"{c['column']}({list(c['ambiguous_domain_tokens'].keys())})"
-                for c in t["columns"]
-                if c.get("ambiguous_domain_tokens")
-            ]
-            ambig_note = f" | verify_tokens={ambig_cols[:4]}" if ambig_cols else ""
-            print(
-                f"  TABLE {t['file']}{sheet_tag}: rows={t['row_count']} cols={t['col_count']} "
-                f"enc={t['encoding']} delim={t['delimiter']!r} exact_dups={t['exact_duplicate_row_count']} "
-                f"warn={t['warnings'][:5]}{ambig_note}"
-            )
-    print(f"Wrote {work_dir / 'case_profile.json'}")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+      raw=r[ci] if ci<len(r) else ""
+      if any(ch in raw for ch in("\ufeff","\u200b","\u200c","\u200d","\u00a0","\u3000","\x00")):inv+=1
+      if "\u2212" in raw or "\u2013" in raw:um+=1
+      if detect_mojibake(raw):mj+=1
+      nv=normalize_cell_text(raw)
+      if len(smp)<5 and nv and nv not in smp:smp.append(nv[:80])
+      if nv in AMBIGUOUS_DOMAIN_TOKENS:amb[nv]=amb.get(nv,0)+1
+      if not nv:mh["<blank>"]=mh.get("<blank>",0)+1;continue
+      ne+=1
+      if nv.lower() in DEFAULT_MISSING_TOKENS:mh[nv]=mh.get(nv,0)+1;continue
+      cs=parse_censored_value(nv)
+      if cs:
+        if cs[0]=="below_lod":bl+=1;mh["<LOD_pattern>"]=mh.get("<LOD_pattern>",0)+1
+        else:au+=1;mh[">ULOQ_pattern>"]=mh.get(">ULOQ_pattern>",0)+1
+        continue
+      if parse_mean_sd(nv):msd+=1;continue
+      if parse_interval(nv):iv+=1;continue
+      if DEC_COMMA_RE.match(nv) and not EN_THOUS_RE.match(nv):dc+=1
+      dec,u,_=parse_number_and_unit(nv,require_known_unit=True)
+      if dec is not None:
+        nc+=1
+        if dec==0:zc+=1
+        if u:iu[u]=iu.get(u,0)+1
+    ce:Dict[str,Any]={"column":h,"total_rows":len(rows),"non_empty":ne,"numeric_parseable":nc,"literal_zero_count":zc,"below_lod_count":bl,"above_uloq_count":au,"missing_token_hits":_cap(mh),"inline_units":_cap(iu),"invisible_char_hits":inv,"samples":smp}
+    for k,v in(("mean_sd_count",msd),("interval_count",iv),("unicode_minus_hits",um),("mojibake_hits",mj),("decimal_comma_candidates",dc)):
+      if v:ce[k]=v
+    if amb:ce["ambiguous_domain_tokens"]=_cap(amb)
+    cols.append(ce)
+  res:Dict[str,Any]={"file":p.name,"encoding":info["encoding"],"encoding_audit":info.get("encoding_audit") or{},"delimiter":info["delimiter"],"row_count":len(rows),"col_count":len(hdrs),"headers":hdrs,"exact_duplicate_row_count":edups,"ragged_row_total":len(info["ragged_rows"]),"ragged_rows":info["ragged_rows"][:20],"warnings":info["warnings"][:30],"columns":cols}
+  if sheet:res["sheet_name"]=sheet
+  if info.get("sheet_names"):res["sheet_names"]=info["sheet_names"]
+  if info.get("skipped_preamble_rows"):res["skipped_preamble_rows"]=info["skipped_preamble_rows"]
+  return res
+def profile_table_file(p:Path)->List[Dict[str,Any]]:
+  if p.suffix.lower() in(".xlsx",".xlsm"):
+    f=load_table(p);shs=f.get("sheet_names") or[]
+    return[_profile_table(p,f,shs[0] if shs else None)]+[_profile_table(p,load_table(p,sheet_name=s),s) for s in shs[1:10]]
+  return[_profile_table(p,load_table(p))]
+def _looks_delim(txt:str)->bool:
+  lns=[ln for ln in txt.splitlines() if ln.strip() and not ln.lstrip().startswith("#")][:10]
+  return len(lns)>=2 and any(lns[0].count(d)>=1 and sum(1 for ln in lns if ln.count(d)==lns[0].count(d))>=max(2,len(lns)-1) for d in("\t",",",";","|"))
+def _snip(p:Path,mx:int)->Dict[str,Any]:
+  e,t,w,a=detect_encoding_with_audit(p.read_bytes());tr=len(t)>mx
+  return{"encoding":e,"encoding_audit":a,"total_chars":len(t),"truncated":tr,"warnings":w,"text":t[:mx]+("\n...[truncated]" if tr else "")}
+def _render_brief(prof:Dict[str,Any])->str:
+  lns=[
+    f"# Case Inspection Brief (`{prof['case_id']}`)", "",
+    f"- **Files**: `{prof['file_count']}` snapshotted | **Tables**: `{len(prof['tables'])}` | **Unreadable**: `{len(prof['unreadable_files'])}`",
+    f"- **Output contract**: `{list((prof.get('output_contract') or {}).keys())}`",
+    f"- **Policy**: {prof['policy_reminder']}", "", "## Encoding & Post-Decode Audit",
+  ]
+  bad=(prof.get("encoding_audit") or{}).get("files_with_issues") or[]
+  if not bad and not prof["unreadable_files"]:lns.append("- Healthy across all decoded files (0 NUL, 0 U+FFFD, 0 C0/C1 controls, 0 residual BOM, 0 mojibake).")
+  else:
+    lns.extend(f"- `{it['file']}` (`enc={it['encoding']}`, `bom={it.get('bom')}`): `{', '.join(it['issues'])}`" for it in bad[:20])
+    lns.extend(f"- UNREADABLE `{u['relpath']}`: `{u['error']}`" for u in prof["unreadable_files"][:10])
+  lns.extend(["","## Tables & Ambiguous Domain Token Alerts"])
+  for t in prof["tables"]:
+    if "error" in t: lns.append(f"- ERROR `{t['file']}`: `{t['error']}`"); continue
+    st = f"[{t['sheet_name']}]" if t.get("sheet_name") else ""
+    lns.append(f"- **`{t['file']}{st}`**: `{t['row_count']}`x`{t['col_count']}` | `enc={t['encoding']}` `delim={t['delimiter']!r}` dups=`{t['exact_duplicate_row_count']}` ragged=`{t['ragged_row_total']}` | headers=`{t['headers']}`")
+    amb = [f"{c['column']}={list(c['ambiguous_domain_tokens'])}" for c in t["columns"] if c.get("ambiguous_domain_tokens")]
+    if amb: lns.append(f"  - **AMBIGUOUS TOKENS (verify before blanking)**: `{', '.join(amb[:8])}`")
+    iu = [f"{c['column']}={list(c['inline_units'])[:4]}" for c in t["columns"] if c.get("inline_units")]
+    if iu: lns.append(f"  - Inline units: `{', '.join(iu[:8])}`")
+    sc = [f"{c['column']}(±={c.get('mean_sd_count', 0)},range={c.get('interval_count', 0)})" for c in t["columns"] if c.get("mean_sd_count") or c.get("interval_count")]
+    if sc: lns.append(f"  - Structured `±`/interval cells: `{', '.join(sc[:8])}`")
+  docs=[k for k in(prof.get("docs_and_meta") or{}) if k not in("case_json","task_md")]
+  if docs: lns.extend(["", "## Auxiliary Docs & Rules", f"- `{docs}`"])
+  return "\n".join(lns)+"\n"
+def main()->int:
+  ap=argparse.ArgumentParser(description="Inspect /input/ files, create snapshots, and run post-decode audit.")
+  ap.add_argument("--input-dir",default="/input");ap.add_argument("--work-dir",default="/app/work");ap.add_argument("--case",default="");ap.add_argument("--task",default="")
+  args=ap.parse_args()
+  in_dir,wdir=Path(args.input_dir),Path(args.work_dir)
+  snap=wdir/"snapshots";snap.mkdir(parents=True,exist_ok=True)
+  if not in_dir.exists():
+    atomic_write_json(wdir / "case_profile.json", {"status": "error", "error": f"missing_input_dir:{in_dir}"})
+    print(f"ERROR: input directory not found: {in_dir}"); return 1
+  snaps,unreadable,tables,meta,eauds=[],[],[],{},{}
+  cid,contract,oroot="UNKNOWN_CASE",{},"/app/output"
+  def _lcase(p:Path,kn:str)->None:
+    nonlocal cid,contract,oroot
+    eauds[kn]=detect_encoding_with_audit(p.read_bytes())[3]
+    cd=read_json_safe(p);cid=str(cd.get("case_id") or cd.get("id") or cid)
+    contract,oroot,meta["case_json"]=parse_output_contract(cd),str(cd.get("output_root") or oroot),cd
+  if args.case and Path(args.case).exists():
+    try:_lcase(Path(args.case),Path(args.case).name)
+    except Exception as e:meta["case_json_error"]=str(e)
+  if args.task and Path(args.task).exists():
+    try:sn=_snip(Path(args.task),8000);meta["task_md"],eauds[Path(args.task).name]=sn,sn["encoding_audit"]
+    except Exception as e:meta["task_md_error"]=str(e)
+  for p in sorted(x for x in in_dir.rglob("*") if x.is_file()):
+    rel=str(p.relative_to(in_dir)).replace("\\","/")
+    ext,kind,dst=p.suffix.lower(),classify_file(p),snap/p.relative_to(in_dir)
+    try:
+      dst.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(p,dst)
+      fb,fs=p.stat().st_size,sha256_file(p)
+      snaps.append({"relpath":rel,"snapshot_path":str(dst),"bytes":fb,"sha256":fs,"kind":kind})
+    except OSError as exc:
+      err = f"os_error:{exc}"; unreadable.append({"relpath": rel, "kind": kind, "error": err})
+      snaps.append({"relpath":rel,"snapshot_path":None,"bytes":None,"sha256":None,"kind":kind,"error":err});continue
+    if ext in TABLE_EXTS:
+      try:
+        tl=profile_table_file(p);tables.extend(tl)
+        if tl and tl[0].get("encoding_audit"):eauds[rel]=tl[0]["encoding_audit"]
+      except Exception as e:tables.append({"file":p.name,"relpath":rel,"error":str(e)})
+      if kind in("data_table_or_dictionary","data_table_or_rules") and ext not in BINARY_EXTS:
+        try:meta[rel]=_snip(p,4000)
+        except Exception as e: meta[f"{rel}_error"] = str(e)
+    elif ext in BINARY_EXTS:meta[rel]={"kind":kind,"binary_asset":True,"bytes":fb}
+    elif p.name.lower()=="case.json" and "case_json" not in meta:
+      try:_lcase(p,rel)
+      except Exception as e:meta["case_json_error"]=str(e)
+    elif p.name.lower()=="task.md" and "task_md" not in meta:
+      try:sn=_snip(p,8000);meta["task_md"],eauds[rel]=sn,sn["encoding_audit"]
+      except Exception as e:meta["task_md_error"]=str(e)
+    elif kind in("dictionary","rules_or_workorder","json_asset"):
+      try:
+        eauds[rel]=detect_encoding_with_audit(p.read_bytes())[3]
+        if ext==".json":
+          obj=read_json_safe(p)
+          ist=(isinstance(obj,list) and bool(obj) and isinstance(obj[0],dict)) or(isinstance(obj,dict) and any(isinstance(obj.get(k),list) and obj.get(k) and isinstance(obj[k][0],dict) for k in("rows","records","data","items","table")))
+          if ist and kind=="json_asset":tables.extend(profile_table_file(p))
+          else:meta[rel]=obj
+        else:meta[rel]=_snip(p,6000)
+      except Exception as e: meta[f"{rel}_error"] = str(e)
+    elif ext in(".txt",".dat",".md",".yaml",".yml"):
+      try:
+        _,txt,_,aud=detect_encoding_with_audit(p.read_bytes());eauds[rel]=aud
+        if ext in(".txt",".dat") and _looks_delim(txt):tables.extend(profile_table_file(p))
+        else:meta[rel]=_snip(p,4000)
+      except Exception as e: meta[f"{rel}_error"] = str(e)
+  bad=[{"file":f,"encoding":a.get("encoding"),"bom":a.get("bom"),"issues":a.get("issues") or[]} for f,a in sorted(eauds.items()) if not a.get("healthy",True)]
+  rmap={t["file"]:t["ragged_row_total"] for t in tables if t.get("ragged_row_total")}
+  prof={
+    "case_id":cid,"input_dir":str(in_dir),"work_dir":str(wdir),"output_root":oroot,"output_contract":contract,
+    "file_count":len(snaps),"snapshots":snaps,"unreadable_files":unreadable,
+    "encoding_audit":{"files_audited":len(eauds),"all_healthy":(not bad and not unreadable and not rmap),"files_with_issues":bad,"ragged_rows_by_table":rmap,"unreadable_file_count":len(unreadable),"per_file":eauds},
+    "tables":tables,"docs_and_meta":meta,
+    "runtime_capabilities":{"python_version":sys.version.split()[0],"python_modules":{m:importlib.util.find_spec(m) is not None for m in("openpyxl","pandas","numpy","scipy","yaml")}},
+    "policy_reminder":"NEVER impute missing/invalid values or infer population statistics. Verify ambiguous tokens ('Na', 'None', '-999', 'ND') against the data dictionary before blanking.",
+  }
+  atomic_write_json(wdir/"case_profile.json",prof);atomic_write_text(wdir/"case_brief.md",_render_brief(prof))
+  print(f"case_id={cid} | files={len(snaps)} | tables={len(tables)} | enc_issues={len(bad)} | unreadable={len(unreadable)} | contract={list(contract)}")
+  for t in tables:
+    if "error" in t: print(f"  TABLE_ERR {t['file']}: {t['error']}")
+    else:
+      st = f"[{t['sheet_name']}]" if t.get("sheet_name") else ""
+      amb = [f"{c['column']}({list(c['ambiguous_domain_tokens'])})" for c in t["columns"] if c.get("ambiguous_domain_tokens")]
+      print(f"  TABLE {t['file']}{st}: rows={t['row_count']} cols={t['col_count']} enc={t['encoding']} delim={t['delimiter']!r} dups={t['exact_duplicate_row_count']} ragged={t['ragged_row_total']}" + (f" | verify={amb[:4]}" if amb else ""))
+  print(f"Wrote {wdir / 'case_profile.json'} and {wdir / 'case_brief.md'}")
+  return 0
+if __name__=="__main__":
+  raise SystemExit(main())
