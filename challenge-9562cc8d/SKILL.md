@@ -1,132 +1,88 @@
 ---
 name: sci-data-viz
 description: >
-  Publication-grade scientific data visualization and provenance toolkit. Use when turning
-  tabular or SQLite scientific datasets into verifiable, journal-ready figures (PNG >=300 DPI +
-  vector PDF/SVG) with principled chart selection, explicit missing/outlier/duplicate handling,
-  statistical annotations, colorblind-safe and grayscale-distinguishable encoding, standalone
-  captions, reproducible plotting scripts, and automated visual/manifest self-inspection.
+  Publication-grade scientific data visualization and provenance toolkit for CSV/TSV/JSON/SQLite
+  datasets. Delivers >=300 DPI PNG + vector PDF/SVG figures with denominator-weighted stratified
+  rates (true n & Wilson CI), explicit-contract SI unit conversion & non-negative domain audit,
+  compact bilingual auto-horizontal layout with B&W redundant encoding, and independent readback QA.
 ---
 
 # Scientific Data Visualization (`sci-data-viz`)
 
-Turn raw scientific tables or SQLite databases into **reproducible, data-grounded, publication-ready figures** under strict honesty and budget discipline (`64` requests / `900s`).
+Turn tabular or SQLite scientific data into **reproducible, journal-ready figures** within the `64`-request / `900s` budget.
 
 ## Core Principles
-1. **数据先行 (Data & Dictionary First)**: Always inspect `/input/case.json`, `/input/task.md`, data dictionaries, and real files (CSV/TSV/JSON/SQLite) before plotting. Never assume column semantics or units from filenames, and never silently replace missing or `<LOD` entries with `0`.
-2. **选型有据 (Principled Chart Selection)**: Match chart type to data structure and scientific question (e.g., boxplot/violin + raw points instead of dynamite bar charts; scatter + 95% CI fit instead of connected unsorted lines; ordered bars/dots instead of pie charts; `Okabe-Ito` + redundant markers/linestyles instead of `jet`/`rainbow`).
-3. **图文同源 (Data-to-Visual Provenance)**: Compute every plotted summary statistic, sample size `n`, error-bar interval (`95% CI`, `SD`, `SEM`, or `IQR`), and statistical test directly from the dataset and save both the standalone plotting script and `*_manifest.json`.
-4. **出版自检 (Visual & Accessibility Loop)**: Export `>=300 DPI` PNG + vector PDF/SVG with TrueType embedding (`pdf.fonttype=42`, `svg.fonttype='none'`), run `inspect_figure.py` to catch edge clipping, whitespace crowding, low DPI, Type 3 fonts, or grayscale/colorblind collisions, and refine once if needed.
+1. **Contract & Data First**: Read `/input/case.json`, `/input/task.md`, dictionaries, and actual tables/SQLite DBs before plotting. Distinguish true `0`, `<LOD`/`ND`/`BDL`/`BLQ`, native nulls, `NaN`/`Inf`, sentinels (`-999`), and exact duplicates—never zero-fill missing/`<LOD` values.
+2. **True `n` & Denominator-Weighted Rates**: For stratified proportions/rates, compute `rate_scale * SUM(numerator) / SUM(denominator)` with 95% Wilson CI and `true n = SUM(denominator)`. Never average stratum percentages unweighted or report row counts as `n`; flag unpaired strata.
+3. **Explicit SI Units & Domain Rules**: Normalize units via exact case-sensitive SI conversion (`mg/L`, `ug/mL`, `g/L`, `mM`, `MPa`, `°C`/`K`, etc.). Exclude incompatible/disallowed units without guessing; exclude negatives only when `allow_negative=False` is declared (never clip to `0`).
+4. **Accessible Layout & Independent Readback**: Auto-switch long/bilingual single-column labels (`85×60 mm`) to horizontal layout with 2-line wrap and Okabe-Ito + filled/hollow markers + distinct linestyles. Export `>=300 DPI` PNG + TrueType PDF/SVG (`pdf.fonttype=42`, `svg.fonttype='none'`) and audit via `inspect_figure.py`.
 
-## Skill Root & Directories
-Resolve the installed skill directory before invoking scripts:
+## Paths & Execution
 ```bash
 SKILL_DIR="${SKILL_DIR:-/skills/weekly-skill}"
 [ -d "$SKILL_DIR/scripts" ] || SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
 mkdir -p /app/work /app/output
 ```
-Keep intermediate files in `/app/work`; place final figures (`.png`, `.pdf`, `.svg`), reproducible plotting scripts (`.py`), manifests (`*_manifest.json`), and `/app/output/result.json` in `/app/output`.
+Keep scratch files in `/app/work`; save final `.png`/`.pdf`/`.svg`, standalone plotting `.py`, `*_manifest.json`, and `/app/output/result.json` in `/app/output`. Run Python with `python3 -B`.
 
 ## 5-Step Workflow
 
-### Step 1: Inspect Case Contract, Data & Fonts (`inspect_case.py`)
+### 1. Inspect Case, Tables & Fonts (`inspect_case.py`)
 ```bash
-python3 "$SKILL_DIR/scripts/inspect_case.py" \
-  --case /input/case.json --task /input/task.md --input-dir /input \
-  --out /app/work/case_profile.json
+python3 -B "$SKILL_DIR/scripts/inspect_case.py" --case /input/case.json --task /input/task.md --input-dir /input --out /app/work/case_profile.json
 ```
-Read `/input/task.md` and `/app/work/case_profile.json` to confirm:
-- Exact `case_id` and every required field in `output_contract`.
-- All tabular files and **SQLite tables** (`sqlite_table`, row counts, dirty/sentinel columns, duplicates, unit hints).
-- Whether CJK characters are present (`cjk_required`) and which fonts are installed (`cjk_fonts_available`).
+Check `case_id`, `output_contract_keys`, `data_contract`, SQLite/tabular schemas, dirty columns, `cjk_required`, and `cjk_fonts_available`.
 
-### Step 2: Plan Chart Selection, Encoding & Journal Spec (`plan_viz.py`)
+### 2. Plan Chart, Statistics & Journal Geometry (`plan_viz.py`)
 ```bash
-python3 "$SKILL_DIR/scripts/plan_viz.py" \
-  --profile /app/work/case_profile.json \
-  --goal auto --journal nature_double \
-  --out /app/work/viz_plan.json
+python3 -B "$SKILL_DIR/scripts/plan_viz.py" --profile /app/work/case_profile.json --goal auto --journal nature_double --out /app/work/viz_plan.json
 ```
-Pass `--table`, `--x`, `--y`, `--group`, or `--journal` (`nature_single`, `nature_1_5`, `nature_double`, `acs_single`, `acs_double`, `ieee_single`, `report_wide`) to match task requirements. Review `chart_selection.primary`, `rejected_antipatterns`, `statistical_spec`, `scale_advice`, and `cleaning_and_unit_alerts`.
+Pass `--table`, `--x`, `--y`, `--group`, `--strata`, `--numerator`, `--denominator`, `--rate-scale 100`, `--pooled-mode auto|on|off`, or `--journal` (`nature_single`, `nature_1_5`, `nature_double`, `acs_single`, `acs_double`, `ieee_single`, `report_wide`).
 
-### Step 3: Write & Run Reproducible Plotting Script (using `viz_kit.py`)
-Write a clean, self-contained script `/app/output/plot_figures.py` that imports `viz_kit` (or embeds equivalent calls so anyone can rerun it directly):
+### 3. Generate Figures & Manifests (`viz_kit.py`)
+Write and run `/app/output/plot_figures.py` using `viz_kit`:
 ```python
-import sys
-from pathlib import Path
+import sys; sys.dont_write_bytecode = True
 sys.path.insert(0, "/skills/weekly-skill/scripts")
-import matplotlib.pyplot as plt
-import viz_kit
+import matplotlib.pyplot as plt, viz_kit
 
-style = viz_kit.configure_publication_style(preset="nature_double", cjk=False)  # set cjk=True if case_profile.cjk_required is True (and use mathtext like CO$_2$, g$^{-1}$ for sub/superscripts)
-df_raw, src_meta = viz_kit.load_dataset("/input/data.sqlite", sqlite_table="measurements")
-df_clean, clean_report = viz_kit.clean_dataframe(df_raw, drop_exact_duplicates=False)
-
-fig, axes = plt.subplots(1, 2, figsize=(style["width_in"], 3.4), constrained_layout=True)
-g_stats = viz_kit.plot_grouped_distribution(axes[0], df_clean, group_col="group", value_col="response",
-                                            ylabel="Response (MPa)", title="Group comparison")
-r_stats = viz_kit.plot_scatter_regression(axes[1], df_clean, x_col="predictor", y_col="response",
-                                          group_col="group", xlabel="Predictor (kg/m³)",
-                                          ylabel="Response (MPa)", title="Predictor relationship")
-viz_kit.add_panel_labels(axes)
-
+style = viz_kit.configure_publication_style(preset="nature_single", cjk=False, width_mm=85, height_mm=60)
+df_raw, src = viz_kit.load_dataset("/input/data.sqlite", sqlite_table="measurements")
+df_clean, audit = viz_kit.audit_and_normalize_dataframe(
+    df_raw, value_col="conc", unit_col="unit", canonical_unit="mg/L",
+    allowed_units=["mg/L", "ug/mL", "μg/mL", "g/L"], allow_negative=False, duplicate_policy="drop_exact",
+)
+fig, ax = plt.subplots(figsize=style["figsize"], constrained_layout=True)
+# Choose matching helper: plot_stratified_rates(...) / plot_point_interval_comparison(...) / plot_grouped_distribution(...) / plot_scatter_regression(...)
+stats = viz_kit.plot_grouped_distribution(ax, df_clean, group_col="group", value_col="conc", ylabel="Concentration (mg/L)", orientation="auto")
 manifest = {
-    "figure_id": "fig1",
-    "title": "Group comparison and predictor relationship",
-    "script_path": "/app/output/plot_figures.py",
-    "source_files": [src_meta["source_path"]],
-    "sql_queries": [src_meta["sql_query"]] if "sql_query" in src_meta else [],
-    "chart_type": "multi_panel_box_strip_and_scatter_fit",
-    "journal_preset": "nature_double",
-    "palette": viz_kit.get_palette("okabe_ito", 3),
-    "redundant_encoding": "markers + direct_n_labels",
-    "axes": [
-        {"panel": "a", "x_label": "Group", "x_unit": "categorical", "x_scale": "linear",
-         "y_label": "Response", "y_unit": "MPa", "y_scale": "linear"},
-        {"panel": "b", "x_label": "Predictor", "x_unit": "kg/m³", "x_scale": "linear",
-         "y_label": "Response", "y_unit": "MPa", "y_scale": "linear"}
-    ],
-    "error_bar_definition": "Mean ± 95% CI (box shows median and IQR; whiskers 1.5x IQR)",
-    "sample_sizes": {"total_raw": len(df_raw), "total_plotted": g_stats["total_plotted"],
-                     "excluded": len(df_raw) - g_stats["total_plotted"],
-                     "by_group": {k: v["n"] for k, v in g_stats["by_group"].items()}},
-    "plotted_statistics": {"grouped": g_stats, "regression": r_stats},
-    "cleaning_rules": [clean_report],
+    "figure_id": "fig1", "title": "Concentration across groups", "script_path": "/app/output/plot_figures.py",
+    "source_files": [src["source_path"]], "sql_queries": [src["sql_query"]] if "sql_query" in src else [],
+    "chart_type": "box_plus_strip", "journal_preset": "nature_single", "target_size_mm": {"width_mm": 85.0, "height_mm": 60.0},
+    "palette": viz_kit.get_palette("okabe_ito", 3), "redundant_encoding": "filled_hollow_markers + linestyles",
+    "axes": [{"panel": "a", "x_label": "Group", "x_unit": "categorical", "x_scale": "linear", "y_label": "Concentration", "y_unit": "mg/L", "y_scale": "linear"}],
+    "error_bar_definition": "Mean ± 95% CI (box = median/IQR)",
+    "sample_sizes": {"total_raw": audit["rows_raw"], "total_plotted": stats["total_plotted"], "excluded": audit["rows_excluded_total"], "by_group": {k: v["n"] for k, v in stats["by_group"].items()}},
+    "plotted_statistics": {"grouped": stats}, "cleaning_rules": [audit],
 }
 manifest["caption"] = viz_kit.generate_caption_draft(manifest)
-viz_kit.save_publication_figure(fig, "/app/output/fig1", manifest=manifest, dpi=300, formats=("png", "pdf", "svg"))
+viz_kit.save_publication_figure(fig, "/app/output/fig1", manifest=manifest, dpi=300, formats=("png", "pdf", "svg"), exact_canvas=True)
 ```
-Run `python3 /app/output/plot_figures.py` and verify exit code 0.
 
-### Step 4: Advisory Visual & Accessibility Inspection (`inspect_figure.py`)
+### 4. Independent Readback & Honesty Audit (`inspect_figure.py`)
 ```bash
-python3 "$SKILL_DIR/scripts/inspect_figure.py" \
-  --image /app/output/fig1.png \
-  --vector /app/output/fig1.pdf --vector /app/output/fig1.svg \
-  --manifest /app/output/fig1_manifest.json \
-  --preset nature_double \
-  --out /app/work/fig1_inspection.json
+python3 -B "$SKILL_DIR/scripts/inspect_figure.py" --image /app/output/fig1.png --vector /app/output/fig1.pdf --vector /app/output/fig1.svg --manifest /app/output/fig1_manifest.json --preset nature_single --out /app/work/fig1_inspection.json
 ```
-Check reported metrics (`size`, `dpi`, `whitespace_ratio`, `edge_ink`, `cvd_min_dist`, vector font type). If any `error` or meaningful `warning` (e.g., `possible_edge_clipping`, `forbidden_rainbow_colormap`, `pdf_type3_font_detected`) appears, apply a single targeted fix in `plot_figures.py` and re-run.
+Verifies PNG `width_mm×height_mm` & `pHYs` DPI, edge clipping, whitespace, grayscale/CVD separation, PDF Type 3 & SVG/PDF text bounds, excluded-row zero-leakage, and blocks unbacked `*`/`**`/`***`/`p <` claims. Apply one targeted fix if any error/warning appears.
 
-### Step 5: Write `/app/output/result.json` Early & Audit (`audit_output.py`)
-Write `/app/output/result.json` covering:
-- Exact `case_id` and **all** fields required by `/input/case.json`'s `output_contract`.
-- Provenance envelope: `status`, `sources` (exact files, SQL queries, raw vs. plotted row counts), `change_records` (missing sentinels, duplicates, visual fixes), `uncertainty` (unspecified units, small-sample/non-normal caveats, missing CJK fonts, outliers retained vs. excluded), and `figures` (paths to `.png`, `.pdf`/`.svg`, `.py`, `*_manifest.json`, and standalone `caption`).
-
-Run the non-blocking deliverable audit:
+### 5. Write `/app/output/result.json` & Audit (`audit_output.py`)
+Populate exact `case_id`, all `output_contract` fields, `status`, `sources`, `change_records`, `uncertainty`, and `figures` (paths + standalone captions), then run:
 ```bash
-python3 "$SKILL_DIR/scripts/audit_output.py" \
-  --result /app/output/result.json \
-  --case /input/case.json \
-  --output-dir /app/output \
-  --out /app/work/audit_report.json
+python3 -B "$SKILL_DIR/scripts/audit_output.py" --result /app/output/result.json --case /input/case.json --output-dir /app/output --out /app/work/audit_report.json
 ```
-Fix any reported `errors` (e.g., missing contract keys or broken artifact paths) before finishing.
 
-## Edge Cases & Honesty Rules
-- **Missing values & `<LOD`**: Distinguish true `0`, `<LOD`/`ND`, text missing tokens, and numeric sentinels (`-999`). Convert sentinels to `NaN` explicitly and record exact excluded counts; never impute missing values as `0`.
-- **Outliers & duplicates**: Flag IQR outliers and exact/near duplicates in `change_records` and `uncertainty`; do not silently drop valid extreme measurements without domain or rule justification.
-- **Units unspecified in source**: Never invent physical units. Label as `"unitless / unspecified in source"` and record in `uncertainty`.
-- **Category overflow (`>6` groups)** or **extreme dynamic range (`max/min >= 100`, all positive)**: Use small-multiple facets / top-k grouping and consider log scaling with explicit tick labels rather than cramped hues or clipped axes.
-- **Missing CJK font in container**: If `cjk_fonts_available` is empty while Chinese text exists, note it in `uncertainty` (`reason: "cjk_font_unavailable"`) and provide clear English/ASCII axis labels (with Chinese mapping in caption/JSON) so figures never render tofu boxes (`□□□`).
+## Guardrails & Edge Cases
+- **Never fabricate significance**: Only draw `*`/`**`/`***` or `p < ...` when backed by a computed inferential p-value in `manifest.plotted_statistics`.
+- **Preserve true zero & legal negatives**: Keep numeric `0` explicitly (`true_zero_count`); retain negative values unless `allow_negative=False` is declared.
+- **Unpaired strata**: Keep unpaired strata visible and tagged `[unpaired]`; report both all-strata and paired-strata-only pooled summaries.
+- **Unspecified units or missing CJK fonts**: Never invent units (label `"unspecified in source"` in `uncertainty`). If `cjk_fonts_available` is empty, use clean ASCII/English axis labels and record `cjk_font_fallback` so figures never render `□□□`.

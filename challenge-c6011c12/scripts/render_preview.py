@@ -3,6 +3,10 @@
 
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 import json
 import math
@@ -10,7 +14,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -119,23 +122,41 @@ def try_cli_renderer(svg_path: Path, png_path: Path, scale: float) -> str | None
     return None
 
 
-def find_ttf_font(bold: bool = False) -> str | None:
-    candidates = (
-        [
-            "C:/Windows/Fonts/arialbd.ttf",
-            "C:/Windows/Fonts/msyhbd.ttc",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-        ]
-        if bold
-        else [
-            "C:/Windows/Fonts/arial.ttf",
-            "C:/Windows/Fonts/msyh.ttc",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        ]
-    )
+def find_ttf_font(bold: bool = False, needs_cjk: bool = False) -> str | None:
+    if needs_cjk:
+        candidates = (
+            [
+                "C:/Windows/Fonts/msyhbd.ttc",
+                "C:/Windows/Fonts/msyh.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            ]
+            if bold
+            else [
+                "C:/Windows/Fonts/msyh.ttc",
+                "C:/Windows/Fonts/simhei.ttf",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            ]
+        )
+    else:
+        candidates = (
+            [
+                "C:/Windows/Fonts/arialbd.ttf",
+                "C:/Windows/Fonts/msyhbd.ttc",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            ]
+            if bold
+            else [
+                "C:/Windows/Fonts/arial.ttf",
+                "C:/Windows/Fonts/msyh.ttc",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            ]
+        )
     for c in candidates:
         if os.path.isfile(c):
             return c
@@ -240,15 +261,21 @@ def render_with_pillow(svg_path: Path, png_path: Path, scale: float) -> bool:
         if local_tag(el.tag) == "symbol" and el.get("id"):
             symbols[el.get("id", "")] = el
 
-    font_cache: dict[tuple[bool, int], Any] = {}
-    ttf_reg = find_ttf_font(False)
-    ttf_bold = find_ttf_font(True) or ttf_reg
+    font_cache: dict[tuple[bool, bool, int], Any] = {}
+    ttf_reg = find_ttf_font(False, False)
+    ttf_bold = find_ttf_font(True, False) or ttf_reg
+    ttf_cjk_reg = find_ttf_font(False, True) or ttf_reg
+    ttf_cjk_bold = find_ttf_font(True, True) or ttf_cjk_reg
 
-    def get_font(px_size: float, bold: bool) -> Any:
+    def get_font(px_size: float, bold: bool, text: str = "") -> Any:
         sz = max(8, int(round(px_size)))
-        key = (bold, sz)
+        needs_cjk = any(ord(c) >= 0x2E80 for c in text)
+        key = (bold, needs_cjk, sz)
         if key not in font_cache:
-            fp = ttf_bold if bold else ttf_reg
+            if needs_cjk:
+                fp = ttf_cjk_bold if bold else ttf_cjk_reg
+            else:
+                fp = ttf_bold if bold else ttf_reg
             if fp:
                 try:
                     font_cache[key] = ImageFont.truetype(fp, sz)
@@ -376,7 +403,7 @@ def render_with_pillow(svg_path: Path, png_path: Path, scale: float) -> bool:
                 px, py = pt(x, y)
                 fs = parse_float(get_prop(el, "font-size"), 13.0) * eff_scale * min(nsx, nsy)
                 bold = (get_prop(el, "font-weight") or "").lower() in ("bold", "600", "700", "800")
-                font = get_font(fs, bold)
+                font = get_font(fs, bold, txt)
                 col = fill or (30, 41, 59, 255)
                 anchor_attr = (get_prop(el, "text-anchor") or "start").lower()
                 pil_anchor = {"middle": "ms", "end": "rs"}.get(anchor_attr, "ls")

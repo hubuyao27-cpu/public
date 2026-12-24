@@ -1,4 +1,4 @@
-# `sci-data-viz` — Publication-Grade Scientific Data Visualization Skill
+# `sci-data-viz` — Publication-Grade Scientific Data Visualization Skill (v2)
 
 A lightweight, deterministic, 5-script skill for turning tabular (`CSV`, `TSV`, `JSON`, `Excel`, `Parquet`) and `SQLite` scientific datasets into verifiable, journal-ready figures (`PNG >= 300 DPI` + vector `PDF`/`SVG`), standalone figure captions, data-to-visual manifests, and reproducible plotting scripts.
 
@@ -6,54 +6,41 @@ A lightweight, deterministic, 5-script skill for turning tabular (`CSV`, `TSV`, 
 
 | Path | Role |
 | :--- | :--- |
-| `SKILL.md` | Agent execution contract and 5-step workflow |
+| `SKILL.md` | Concise agent execution contract and 5-step workflow |
 | `SUBMISSION.md` | Challenge summary (好任务 / 好作品 / 好效果) |
 | `GITHUB_URL.txt` | Public GitHub repository link |
-| `resources/viz_rules.json` | Chart selection matrix, anti-patterns, journal presets, Okabe-Ito palettes, CJK font fallback list |
+| `resources/viz_rules.json` | Chart selection matrix (incl. `stratified_rate`), anti-patterns, journal presets, Okabe-Ito palettes, CJK font fallback list |
 | `resources/output_contract.json` | Reference envelope schema for `result.json` and `*_manifest.json` |
 | `examples/minimal_example.md` | Self-contained minimal walkthrough with embedded sample data and clearly marked illustrative output |
-| `scripts/inspect_case.py` | Step 1: Profiles `case.json`, `task.md`, CSV/TSV/JSON/SQLite tables, sentinels, duplicates, units, and installed fonts |
-| `scripts/plan_viz.py` | Step 2: Produces chart recommendation, rejected anti-patterns, statistical/encoding spec, and journal export geometry |
-| `scripts/viz_kit.py` | Step 3: Reusable Matplotlib publication library (Okabe-Ito + markers/linestyles, CJK fallback, atomic PNG+PDF+SVG export + manifest + caption draft) |
-| `scripts/inspect_figure.py` | Step 4: Non-blocking visual & accessibility auditor (edge clipping, DPI/width, whitespace, grayscale + deuteranopia/protanopia simulation, PDF Type 3 / SVG glyph check, manifest reconciliation) |
+| `scripts/inspect_case.py` | Step 1: Profiles `case.json` (incl. `data_contract`), `task.md`, CSV/TSV/JSON/SQLite tables, sentinels, duplicates, units, and installed fonts |
+| `scripts/plan_viz.py` | Step 2: Routes chart selection (incl. `--numerator`/`--denominator`/`--strata`/`--rate-scale`/`--pooled-mode`), orientation advice, anti-patterns, and journal export geometry |
+| `scripts/viz_kit.py` | Step 3: Reusable Matplotlib library — denominator-weighted stratified rates (`compute_stratified_rates` / `plot_stratified_rates`), explicit-contract case-sensitive SI unit conversion & non-negative audit (`audit_and_normalize_dataframe`), compact bilingual auto-horizontal layout (`plot_point_interval_comparison` + `wrap_bilingual_label`), B&W redundant encoding, and atomic PNG+PDF+SVG+manifest export |
+| `scripts/inspect_figure.py` | Step 4: Non-blocking readback auditor — PNG physical `width_mm×height_mm` & raw `pHYs` DPI chunk, edge clipping, whitespace, grayscale/CVD separation, PDF Type 3 & SVG/PDF text bounds, element provenance, spurious `*`/`p <` significance defense, and excluded-row zero-leakage verification |
 | `scripts/audit_output.py` | Step 5: Non-blocking deliverable & `output_contract` completeness checker |
 
-## Dependencies & Environment
+## Core v2 Capabilities
 
-- **Python**: `>= 3.8` (tested on `3.13.5`)
-- **Required packages**: `matplotlib`, `numpy`, `pandas`, `Pillow` (`PIL`), Python standard library (`sqlite3`, `csv`, `json`, `hashlib`)
-- **Optional enhanced packages**: `scipy` (Shapiro-Wilk normality check, Welch's t-test, Mann-Whitney U, ANOVA, Kruskal-Wallis, Pearson/Spearman p-values; gracefully degrades if absent), `openpyxl` (Excel), `pyarrow` (Parquet)
-- **Installation**:
-  ```bash
-  pip install matplotlib numpy pandas pillow scipy
-  ```
+1. **Stratified Proportions / Rates (`true n` & Denominator-Weighted Pooling)**:
+   - Computes per-stratum `rate_scale * SUM(numerator) / SUM(denominator)` with 95% Wilson CI, denominator-weighted pooled rates (never unweighted average of stratum percentages), `true n = SUM(denominator)` (never row count), automatic unpaired-stratum flagging, and paired-strata Cochran-Mantel-Haenszel testing.
+2. **Explicit-Contract Case-Sensitive SI Unit Conversion & Non-Negative Domain Audit**:
+   - Supports `unit_col`, `canonical_unit`, `allowed_units`, `allow_negative`, and `duplicate_policy` from `/input/case.json` or explicit parameters.
+   - Strict case-sensitive SI table (`mg/L`, `ug/mL`/`μg/mL`, `g/L`, `mM`/`uM`/`nM`/`M`, `MPa`/`kPa`/`Pa`, `ms`/`s`/`min`/`h`, `°C`/`K`, etc.); incompatible/disallowed units are explicitly excluded without guessing; negatives are excluded only when `allow_negative=False` (never clipped to `0`); true `0` is strictly distinguished from `<LOD`/`ND`/`BDL`/`BLQ`, native null, `NaN`/`Inf`, sentinels, and duplicates (`zero_filled=False, imputed=False`).
+3. **Compact Single-Column Bilingual Auto-Horizontal Layout & B&W Redundant Encoding**:
+   - Automatic horizontal layout (`orientation="auto"`) for compact canvases (e.g. `85 × 60 mm`) with long or CJK/Latin bilingual labels, CJK/Latin visual-width-aware 2-line wrapping, and Okabe-Ito + filled/hollow markers (`o`/`s`/`^`/`D`) + distinct errorbar linestyles (`-`/`--`/`-.`/`:`).
+4. **Independent Readback & Anti-Fabrication Verification**:
+   - Parses raw PNG `pHYs` chunks, SVG `<text>` XML coordinates vs `viewBox`, and PDF `/MediaBox` + content streams; catches fabricated `*`/`**`/`***`/`p <` significance annotations lacking computed p-values in `manifest.plotted_statistics` and catches excluded-row leakage.
 
-## Supported Journal Export Presets
+## Dependencies & Supported Journal Presets
 
-| Preset | Target Width | Default Height | Min Font | DPI | Vector Fonts |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `nature_single` | `85.0 mm` (`3.35 in`) | `2.65 in` | `7.0 pt` | `300` | TrueType (`42`) / SVG text |
-| `nature_1_5` | `120.0 mm` (`4.72 in`) | `3.40 in` | `7.5 pt` | `300` | TrueType (`42`) / SVG text |
-| `nature_double` | `175.0 mm` (`6.89 in`) | `4.30 in` | `8.0 pt` | `300` | TrueType (`42`) / SVG text |
-| `acs_single` | `82.5 mm` (`3.25 in`) | `2.60 in` | `7.0 pt` | `300` | TrueType (`42`) / SVG text |
-| `acs_double` | `178.0 mm` (`7.00 in`) | `4.40 in` | `8.0 pt` | `300` | TrueType (`42`) / SVG text |
-| `ieee_single` | `88.9 mm` (`3.50 in`) | `2.70 in` | `7.5 pt` | `300` | TrueType (`42`) / SVG text |
-| `report_wide` | `160.0 mm` (`6.30 in`) | `4.20 in` | `8.5 pt` | `300` | TrueType (`42`) / SVG text |
+- **Python**: `>= 3.8` (tested on `3.13.5`) with `matplotlib`, `numpy`, `pandas`, `Pillow`, optional `scipy`.
+- **Presets**: `nature_single` (`85×60 mm`), `nature_1_5` (`120×86 mm`), `nature_double` (`175×109 mm`), `acs_single` (`82.5×60 mm`), `acs_double` (`178×112 mm`), `ieee_single` (`88.9×64 mm`), `report_wide` (`160×105 mm`), plus custom `width_mm`/`height_mm` via `figsize_from_mm()`.
 
 ## Quickstart
 
 ```bash
-python3 scripts/inspect_case.py --case /input/case.json --task /input/task.md --input-dir /input --out /app/work/case_profile.json
-python3 scripts/plan_viz.py --profile /app/work/case_profile.json --goal auto --journal nature_double --out /app/work/viz_plan.json
-# Write and run /app/output/plot_figures.py importing viz_kit
-python3 scripts/inspect_figure.py --image /app/output/fig1.png --vector /app/output/fig1.pdf --vector /app/output/fig1.svg --manifest /app/output/fig1_manifest.json --out /app/work/fig1_inspection.json
-python3 scripts/audit_output.py --result /app/output/result.json --case /input/case.json --output-dir /app/output --out /app/work/audit_report.json
+python3 -B scripts/inspect_case.py --case /input/case.json --task /input/task.md --input-dir /input --out /app/work/case_profile.json
+python3 -B scripts/plan_viz.py --profile /app/work/case_profile.json --goal auto --journal nature_single --out /app/work/viz_plan.json
+python3 -B /app/output/plot_figures.py
+python3 -B scripts/inspect_figure.py --image /app/output/fig1.png --vector /app/output/fig1.pdf --vector /app/output/fig1.svg --manifest /app/output/fig1_manifest.json --out /app/work/fig1_inspection.json
+python3 -B scripts/audit_output.py --result /app/output/result.json --case /input/case.json --output-dir /app/output --out /app/work/audit_report.json
 ```
-
-## Scope, Boundaries & Known Limitations
-
-- **In scope**: Chart selection, visual encoding, statistical/sample-size annotation, standalone captions, colorblind/grayscale checks, reproducible plotting scripts, and publication-grade export for tabular & SQLite scientific data.
-- **Out of scope**: Experimental design, power/sample-size calculation, novel statistical model invention, full manuscript writing, or manual bitmap retouching.
-- **Limitations**:
-  - Pixel-based visual inspection (`inspect_figure.py`) checks edge clipping, canvas density, DPI/dimensions, colorblind/grayscale separation, and vector font embedding, but does not perform OCR-level text collision detection; complex dense multi-panel layouts benefit from visual preview inspection when available.
-  - CJK rendering requires at least one CJK TrueType/OpenType font installed in the container; otherwise `viz_kit.py` reports a clear warning so labels can fall back cleanly to ASCII/English without tofu glyphs.

@@ -5,10 +5,13 @@ starting deck structure, pre-edit baseline snapshot, and sandbox tools/fonts.
 
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 import re
 import shutil
-import sys
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -16,12 +19,19 @@ from xml.etree import ElementTree as ET
 from common import (
     atomic_write_json,
     atomic_write_text,
+    classify_bg_polarity,
     compact_text,
+    detect_decorative_zones,
     emu_to_in,
     ensure_dir,
+    extract_theme_color_map,
     probe_environment,
     read_json,
     read_text_safe,
+    relative_luminance,
+    resolve_slide_or_layout_bg_rgb,
+    rgb_to_hex,
+    scan_pptx_native_charts,
     sha256_file,
 )
 
@@ -94,6 +104,7 @@ def inspect_pptx_structure(pptx_path: Path, include_slides: bool = True) -> dict
     prs = Presentation(str(pptx_path))
     slide_w = emu_to_in(prs.slide_width)
     slide_h = emu_to_in(prs.slide_height)
+    theme_rgb_map = extract_theme_color_map(prs)
 
     layouts: list[dict[str, Any]] = []
     for idx, layout in enumerate(prs.slide_layouts):
@@ -118,14 +129,28 @@ def inspect_pptx_structure(pptx_path: Path, include_slides: bool = True) -> dict
                     ],
                 }
             )
+        bg_rgb = resolve_slide_or_layout_bg_rgb(layout, theme_rgb_map)
+        deco_zones, safe_box = detect_decorative_zones(layout, slide_w, slide_h)
         layouts.append(
             {
                 "layout_index": idx,
                 "name": layout.name,
+                "bg_hex": rgb_to_hex(bg_rgb),
+                "bg_polarity": classify_bg_polarity(bg_rgb),
+                "bg_luminance": round(relative_luminance(bg_rgb), 3),
+                "decorative_zones": deco_zones,
+                "safe_content_box_in": safe_box,
                 "placeholder_count": len(phs),
                 "placeholders": phs,
             }
         )
+
+    native_charts: list[dict[str, Any]] = []
+    charts_by_slide: dict[int, list[dict[str, Any]]] = {}
+    if include_slides:
+        native_charts = scan_pptx_native_charts(pptx_path)
+        for ch in native_charts:
+            charts_by_slide.setdefault(int(ch["source_slide_index"]), []).append(ch)
 
     slides_summary: list[dict[str, Any]] = []
     used_fonts: set[str] = set()
@@ -133,6 +158,8 @@ def inspect_pptx_structure(pptx_path: Path, include_slides: bool = True) -> dict
         for s_idx, slide in enumerate(prs.slides, start=1):
             shapes_info: list[dict[str, Any]] = []
             title_text = ""
+            slide_charts = charts_by_slide.get(s_idx, [])
+            chart_by_id = {c["shape_id"]: c for c in slide_charts if c.get("shape_id") is not None}
             for sh in slide.shapes:
                 sh_info: dict[str, Any] = {
                     "shape_id": sh.shape_id,
@@ -170,6 +197,13 @@ def inspect_pptx_structure(pptx_path: Path, include_slides: bool = True) -> dict
                 if sh.has_table:
                     tbl = sh.table
                     sh_info["table_dims"] = [len(tbl.rows), len(tbl.columns)]
+                if sh.has_chart:
+                    sh_info["has_chart"] = True
+                    cmeta = chart_by_id.get(sh.shape_id)
+                    if cmeta:
+                        sh_info["chart_part"] = cmeta.get("chart_part")
+                        sh_info["chart_types"] = cmeta.get("chart_types")
+                        sh_info["series_count"] = cmeta.get("series_count")
                 if sh.shape_type == 13:  # PICTURE
                     try:
                         img = sh.image
@@ -190,6 +224,8 @@ def inspect_pptx_structure(pptx_path: Path, include_slides: bool = True) -> dict
                     "title": title_text,
                     "shape_count": len(shapes_info),
                     "shapes": shapes_info,
+                    "native_chart_count": len(slide_charts),
+                    "native_charts": slide_charts,
                     "speaker_notes_preview": compact_text(notes_text, 220),
                     "has_speaker_notes": bool(notes_text),
                 }
@@ -212,6 +248,8 @@ def inspect_pptx_structure(pptx_path: Path, include_slides: bool = True) -> dict
         "used_fonts": sorted(used_fonts),
         "layouts": layouts,
         "slides": slides_summary,
+        "native_chart_count": len(native_charts),
+        "native_charts": native_charts,
     }
 
 
@@ -359,16 +397,38 @@ def render_brief_md(profile: dict[str, Any]) -> str:
             ph_desc = ", ".join(
                 f"idx={p['idx']}({p['type']} {p['box_in']})" for p in lay.get("placeholders", [])
             )
-            lines.append(f"- Layout `{lay['layout_index']}` (`{lay['name']}`): {ph_desc or 'no placeholders'}")
+            bg_tag = f"bg={lay.get('bg_polarity', 'light')}({lay.get('bg_hex', '#FFFFFF')})"
+            deco_n = len(lay.get("decorative_zones") or [])
+            deco_tag = f", deco_zones={deco_n}, safe_box={lay.get('safe_content_box_in')}" if deco_n else ""
+            lines.append(
+                f"- Layout `{lay['layout_index']}` (`{lay['name']}`, {bg_tag}{deco_tag}): {ph_desc or 'no placeholders'}"
+            )
 
     start = profile.get("starting_deck_info")
     if start:
         lines.extend(["", f"## Starting Deck Slides ({start.get('slide_count')} slides)"])
         for sl in start.get("slides", []):
+            ch_n = sl.get("native_chart_count", 0)
+            ch_tag = f" | native_charts={ch_n}" if ch_n else ""
             lines.append(
                 f"- Slide {sl['slide_number']} (`{sl['layout_name']}`): "
-                f"title=\"{sl['title']}\" | shapes={sl['shape_count']} | notes={sl['has_speaker_notes']}"
+                f"title=\"{sl['title']}\" | shapes={sl['shape_count']}{ch_tag} | notes={sl['has_speaker_notes']}"
             )
+        start_charts = start.get("native_charts") or []
+        if start_charts:
+            lines.extend(["", f"## Native OOXML Charts in Starting Deck ({len(start_charts)})"])
+            for ch in start_charts:
+                wbs = ", ".join(
+                    f"{w['part']}(readable={w.get('xlsx_readable')},sheets={w.get('sheet_count')})"
+                    for w in (ch.get("embedded_workbooks") or [])
+                ) or "none"
+                extras = (ch.get("style_parts") or []) + (ch.get("color_parts") or [])
+                ext_str = f" | style/color={extras}" if extras else ""
+                lines.append(
+                    f"- Slide {ch['source_slide_index']} chart[{ch['chart_index_on_slide']}] "
+                    f"`{ch['chart_part']}` types={ch.get('chart_types')} series={ch.get('series_count')} "
+                    f"bbox={ch.get('bbox')} | workbooks={wbs}{ext_str}"
+                )
 
     font_warn = profile.get("font_warnings", [])
     if font_warn:
@@ -593,11 +653,12 @@ def main() -> int:
     atomic_write_json(out_json, profile)
     atomic_write_text(out_md, render_brief_md(profile))
 
+    n_charts = len((starting_info or {}).get("native_charts") or [])
     print(
         f"[inspect_case] case_id={profile['case_id']} mode={mode} "
         f"target_slides={target_slides} template={bool(template_path)} "
         f"starting_deck={bool(starting_path)} layouts={len((template_info or {}).get('layouts', []))} "
-        f"out={out_json.as_posix()}"
+        f"native_charts={n_charts} out={out_json.as_posix()}"
     )
     return 0
 

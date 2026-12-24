@@ -2,53 +2,47 @@
 
 ## 好任务
 
-本 Skill 面向论文与科研汇报中**多张关联科研插图（系列图）的素材复用与视觉风格统一**任务，重点覆盖以下场景：
+本 Skill 面向论文与科研汇报中**多张关联科研插图（系列图）的素材复用、视觉风格统一与增量增补/替换维护**任务：
 
-- **适用对象与场景**：同一研究工作中的多张实验流程图、表征/验证路线图、体系架构图等系列图稿（典型如 2–4 张及以上可编辑 SVG 系列图，或包含参考样式与素材库的科研图集），支持跨图统一配色、字体、线宽、圆角、箭头与复用图标，并支持在**新增或替换其中一张图稿**时直接沿用已确认的配置规则。
+- **适用对象与场景**：同一研究工作中的多张实验流程图、验证路线图、体系架构图等系列图稿（涵盖可编辑 SVG 系列图、外部矢量图标库与术语表，以及需调用运行环境生图模型处理的栅格原图/图标场景），支持跨图统一配色、字体、线宽、圆角、箭头与复用素材，并在**新增或替换部分图稿**时完整继承既有样式与整套映射。
 - **典型输入与期望产出**：
-  - 输入：`/input/case.json`、`task.md`，以及系列图稿（如 `series_a.svg`、`series_b.svg`、`series_c.svg`）、样式规范（`style.json`）、可选的素材映射与外部 SVG 素材库（`assets_map.json`、`sample_tube.svg`、`incubator.svg`、`plate_reader.svg` 等）、可选的术语规范表（`terms.csv`）。
-  - 产出：风格统一后的可编辑 `.svg` 系列图稿、按需渲染的高分辨率 `.png` 预览图、机器可读且可继续复用的 `style_config.json` 与 `asset_mapping.json`，以及严格满足 `output_contract` 的 `/app/output/result.json`。
+  - 输入：`/input/case.json`、`task.md`、`environment/resources.yaml`，以及系列图稿、样式规范（`style.json` 或既往冻结 `style_config.json`）、素材库与映射表（`assets_map.json` / `asset_mapping.json` + 图标 `.svg`）、术语表（`terms.csv`）或栅格原图（`.png`/`.jpg`）。
+  - 产出：风格统一后的可编辑 `.svg` 系列图稿（未改旧图原样保留）、高分辨率 `.png` 预览图、可复用的冻结 `style_config.json` 与含逐图/逐类/全套对象汇总的 `asset_mapping.json`，以及满足动态顶层及嵌套 `output_contract` 的 `/app/output/result.json`。
 - **明确不处理的情况**：
-  - 不凭空捏造或改写原始科学内容、实验数值、单位、节点数量或流程方向；
-  - 不替代实验数据分析与数值绘图建模（如原始谱图拟合、统计检验）；
-  - 不将单一主观审美（如“去 AI 味”）凌驾于案例给定的样式规范与科学准确性之上。
-- **为什么值得做**：科研论文和组会/答辩汇报中，不同合作者或不同阶段产出的插图往往风格割裂，后期增补或替换一张图就要人工重调全套字体、颜色与图标。将该过程沉淀为“确定性样式/素材引擎 + 可复用配置 + 非阻塞视觉自检”的 Skill，可显著降低人工返工成本并保证整套图稿长期一致。
+  - 不凭空编造或篡改原始科学内容、实验数值、单位、坐标刻度、科学节点数量或流程方向；
+  - 不将整张位图通过 `<image>` 套壳进 `.svg` 冒充可编辑矢量图，也不在缺少生图工具时捏造生图结果；
+  - 不替代统计建模或原始谱图拟合等数据分析任务。
+- **为什么值得做**：系列科研插图往往由多位作者在不同阶段完成，后期一旦新增或替换某一张图，人工逐项对齐配色、字体、线宽与图标极易漂移或遗漏映射。将其工程化为“确定性样式/素材引擎 + 整套配置继承 + 生图闭环规范 + 建议式审计”的 Skill，可显著降低返工并维持长期一致。
 
 ## 好作品
 
-本 Skill 以 `/skills/weekly-skill/SKILL.md` 为统一入口，面向 Harbor 沙箱（DeepSeek Harness，64 步 / 900 s 预算）采用精简、低耦合、无重门禁的模块化架构：
+本 Skill 以 `/skills/weekly-skill/SKILL.md`（精简至 51 行，降低 64 步预算下的阅读与调度开销）为统一入口，核心细节下沉至 `resources/` 与 5 个轻量脚本（全部内置 `sys.dont_write_bytecode = True`）：
 
-- **文件分工**：
-  - `SKILL.md`：定义清晰的 5 步标准执行路径（检视契约 → 统一现有系列并导出配置 → 按需增补/替换图稿 → 渲染 PNG 预览 → 产出 `result.json` 并执行建议式审计）与科学保真约束。
-  - `scripts/inspect_case.py`：单步扫描 `/input/case.json`、`task.md`、`environment/resources.yaml` 与全部输入目录，自动区分系列图 SVG 与外部素材 SVG，提取 `output_contract`、节点数、排版方向、现用颜色/字体/线宽及可用渲染后端，输出精简 JSON 摘要，为执行 Agent 节省大量探索步数。
-  - `scripts/unify_series.py`：核心确定性引擎，包含两个子命令：
-    - `unify`：保留原 SVG 的 `viewBox`、节点数量、布局方向、连接拓扑与科学数值/单位；统一根与元素的 `font-family`、3 级字号与 WCAG 对比度；清理冲突内联 `style`；建立跨图确定性语义色板映射；将外部素材 SVG 标准化为 `<defs><symbol>` 并以 `<use>` 嵌入对应节点，同时自动调整同节点居中文字至右侧文本列并防溢出；按 `terms.csv` 做边界安全的术语规范化；导出可复用的 `style_config.json` 与 `asset_mapping.json`。
-    - `add-figure`：在新增或替换图稿时，直接读取已确认的 `style_config.json` 与 `asset_mapping.json`，依据结构化 JSON 规格生成完全同风格、同素材、同语义配色的可编辑 SVG。
-  - `scripts/render_preview.py`：多后端 SVG 转 PNG 预览器，按 `cairosvg → rsvg-convert → resvg → inkscape → magick/convert → 纯 Python Pillow 2x 超采样矢量渲染` 顺次降级，确保不同容器环境中都能稳定输出清晰 PNG。
-  - `scripts/audit_series.py`：非阻塞建议式（Advisory）审计器，检查 `result.json` 与 `output_contract` 字段完整性、跨图字体/线宽一致性、输入输出节点数与方向一致、数值与术语保留、SVG 文本越界/重叠以及 PNG 非空白完整性；仅输出明确可操作建议，不以非核心警告卡死 Agent 步数。
-  - `scripts/preflight.py`：本地提交前合规自检脚本（文件数、单文件与总大小、UTF-8 编码、后缀白名单、无密钥泄漏、`SKILL.md` frontmatter、`SUBMISSION.md` 三段结构与 `GITHUB_URL.txt` 格式）。
-  - `resources/output_contract_guide.md` 与 `resources/style_and_asset_rules.md`：补充说明动态契约适配、科学不变式以及当 `environment/resources.yaml` 提供外部生图模型时的双模式提示词锁定协议。
-
-- **如何调用与复用到新案例**：
-  1. 对新案例先运行 `inspect_case.py` 生成 `case_brief.json`；
-  2. 运行 `unify_series.py unify --from-brief ...` 统一已有图稿并沉淀 `style_config.json` 与 `asset_mapping.json`；
-  3. 后续任何新增或替换图稿，只需编写轻量节点/连线 JSON 规格，调用 `unify_series.py add-figure --style style_config.json --assets-map asset_mapping.json` 即可完全沿用既有素材与样式规则。
+- **入口与规则资源**：
+  - `SKILL.md`：直击 5 步标准执行路径（检视契约与环境能力 → 统一初始系列并冻结配置 → 增补/替换整套复用继承 → 栅格/外置生图闭环入口 → 预览渲染与建议式审计）。
+  - `resources/style_and_asset_rules.md`：定义科学保真不变式、矢量统一规范、整套继承规则，以及面向外部生图模型的**可填空结构化 Prompt 模板**（锁定轮廓/参考图、精确对象数量与方向、视角/线宽/色值/圆角、仅开放许可编辑区、锁定不可变文字/坐标/刻度/连接与保护层、禁止额外文字/图标/图例/水印）、**回读检验清单**（轮廓/数量/方向/边缘与严禁位图套壳 SVG）和无工具/失败时的诚实降级规范。
+  - `resources/output_contract_guide.md`：说明动态嵌套 `output_contract` 适配、v2 配置文件结构以及 `status: "partial"` + `limitations` 诚实报告格式。
+- **脚本分工**：
+  - `scripts/inspect_case.py`：单步扫描 `/input/case.json`、`task.md`、`environment/resources.yaml` 与输入文件，自动排除图例/背景装饰识别真实科学节点，检测嵌入式栅格与 `image_gen_capabilities`（区分启用/禁用生图配置）。
+  - `scripts/unify_series.py`：核心确定性引擎，包含 `unify` 与 `add-figure` 子命令：
+    - 统一字体/3 级字号/WCAG 对比度、线宽、圆角与语义色板，通过 `<defs><symbol>` + `<use>` 绑定外部图标，按 `terms.csv` 做边界安全术语规范化，并将图例与背景装饰排除在科学节点计数之外；
+    - 支持 `--reuse <prev_style_config.json>`、`--previous-map <prev_asset_mapping.json>`、`--carry` 与 `--add-spec`：增补或替换图稿时，未改旧图按字节原样复制并完整继承映射（无映射旧图仍显式登记 `[]`），被替换旧图的同名映射彻底剔除，新/替图严格复用冻结色槽、字体、线宽与术语规则，并在 `asset_mapping.json` 输出逐图、逐类、全套 `object_summary` 与 `inheritance` 追踪。
+  - `scripts/render_preview.py`：多后端 SVG 转 PNG 预览器（`cairosvg → rsvg-convert → resvg → inkscape → magick/convert → Pillow 2x 超采样`，支持 CJK 字体回退）。
+  - `scripts/audit_series.py`：纯非阻塞建议式审计器（恒定 `exit 0`），检查跨图字体/线宽/圆角/色板一致、输入输出科学节点数与数值保留、继承映射一致性与全套总数核对、禁止位图套壳 SVG、PNG 非空白完整性，以及动态解析 `/input/case.json` 顶层与嵌套 `output_contract` 必填字段与文件存在性。
+  - `scripts/preflight.py`：提交前合规预检（文本后缀白名单、零 `__pycache__`、大小/文件数上限、UTF-8、无密钥、`SKILL.md` frontmatter、`SUBMISSION.md` 与 `GITHUB_URL.txt`）。
 
 ## 好效果
 
-以下为本地实际执行并验证的结果（均基于公开 `input_manifest.json` 文件结构在提交包外的 `local_test/` 中构造仿真测试集实跑，未在 Harbor 评测平台运行过，故不提供任何平台评测分数）：
+以下均为本地黑盒测试实际运行并核验的结果（测试脚本与预览 PNG 均位于提交包外的 `local_tests/`，不含任何编造或未执行的平台评测数据）：
 
-1. **5 组本地端到端实测全部通过**（运行 `local_test/run_local_tests.py`，所有子步骤返回码 `0`，`audit_series.py` 全部报告 `passed: true`、`error_count: 0`、`warning_count: 0`）：
-   - `01-01`（双图横竖混排统一，原图分别使用 Comic Sans / Times New Roman 与杂乱配色）：输出 2 张 SVG + 2 张 2x PNG，节点数（3 / 3）与横竖排布方向完整保留，全系列统一为 `Arial, Helvetica, sans-serif` 与 `stroke-width = 2.0`。
-   - `01-02`（3 图扩展统一，节点数 3 / 3 / 4）：输出 3 张 SVG + 3 张 PNG，跨图字体、线宽、圆角与配色映射完全一致。
-   - `01-03`（外部素材库 `sample_tube.svg`、`incubator.svg`、`plate_reader.svg` + `assets_map.json`）：输出 2 张 SVG 共 6 处 `<use>` 素材绑定与 2 张 PNG，同一素材在两张图中保持相同图标与语义色槽。
-   - `01-04`（含 `terms.csv` 术语规范化：`q-PCR → RT-qPCR`、`PBS buffer → PBS (pH 7.4)`、`OD450 → A450`）：所有非规范术语全部准确替换，同时 `10 min`、`4 °C`、`40 cycles`、`n = 3`、`37 °C`、`CV < 5%` 等科学数值与单位完整保留。
-   - `01-05`（增量新增图规则复用）：直接复用 `01-03` 导出的 `style_config.json` 与 `asset_mapping.json` 生成 4 节点新图 `series_d.svg` 并与 `01-03` 输出联合审计（3 张图共 10 处素材引用，字体与线宽 100% 一致）。
-2. **PNG 预览目视验收与迭代修复**：
-   - 本机在无 `cairosvg` / `rsvg-convert` 环境下通过 `pillow-fallback` 2x 超采样后端成功渲染全部 PNG 并逐张目视检查。
-   - 首轮目视检查中发现 3 处实际瑕疵并当场修复后复测通过：（a）左侧插入图标时节点内主副行居中文字中轴未同步右移；（b）`add-figure` 中较长标签（如 `Secondary Incubation`）右侧留白偏紧；（c）同一素材跨图默认配色未按素材 ID 固定。
-3. **提交包合规预检**：运行 `scripts/preflight.py` 验证通过，全部文件为 UTF-8 纯文本且无二进制文件、无 `__pycache__`、无密钥信息。
-4. **已知限制与可能失败的边界**：
-   - `unify_series.py` 针对结构清晰的标准 SVG 矢量图优化；若输入 SVG 使用高度复杂的嵌套 CSS 选择器、`<foreignObject>` HTML 文本、复杂矩阵变换 `matrix(...)` 或把文字转为纯 `<path>` 轮廓，自动文本替换与节点框识别可能退化，需要 Agent 在脚本输出基础上进一步定向编辑。
-   - `render_preview.py` 的 `pillow-fallback` 后端不支持 SVG 滤镜、渐变、虚线和复杂弧线命令 `A/a`；在安装了 `cairosvg`、`rsvg-convert`、`resvg` 或 `inkscape` 的 Linux 容器中会优先调用原生高保真渲染器。
-   - 若隐藏测试案例要求调用外部生图模型生成写实位图而非可编辑 SVG，本 Skill 仅提供提示词锁定与配置规范，实际图像质量受运行环境中生图模型本身能力限制。
+1. **v2 端到端黑盒测试 4 大场景全部通过**（运行 `python -B local_tests/run_v2_tests.py`，全部返回 `all_passed: true`）：
+   - **场景 1（3 图混排 + 外部素材库 + 术语表 + 图例排除）**：`series_a.svg`（含 1 个图例框 + 2 个色块共 3 个非科学元素）、`series_b.svg`（竖排含 `PBS buffer`/`q-PCR`/`OD450`）与 `series_c.svg`（零素材匹配图）一键统一；`audit_series.py` 报告 `passed: true`（0 errors, 0 warnings），准确记录 `total_figures: 3`、`total_scientific_nodes: 8`、`total_excluded_non_scientific: 3`、`total_bound_assets: 6`，且 `series_c.svg` 显式登记空映射 `[]`。
+   - **场景 2（增补第 4 张新图 `series_d.svg` + 替换第 2 张图 `series_b.svg`）**：通过 `--reuse` + `--previous-map` + `--carry` + `--add-spec` 实测验证：`series_a.svg` 与 `series_c.svg` 按字节原样保留且映射零漂移（`series_c.svg` 仍显式保留 `[]`）；旧版 3 节点 `series_b.svg` 映射被完全剔除并替换为新版 4 节点映射；整套 4 图字体统一为 `Arial, Helvetica, sans-serif`、节点线宽 `2.0`、圆角 `8.0`、`object_summary` 全套总数（`4 figs / 13 scientific nodes / 3 excluded / 11 bound assets`）与实际 SVG 精确一致；同步验证独立 `add-figure --reuse --previous-map --asset-map-out` 增补第 5 张图 `series_e.svg` 并完整继承前 4 图映射。
+   - **场景 3（动态嵌套 `output_contract` + 缺生图工具诚实 `partial` + 位图套壳检测）**：实测 `audit_series.py` 对残缺嵌套 `result.json` 恒定 `exit 0` 并精准检出缺失的嵌套字段（如 `config.style_config_path`、`deliverables.summary`、`deliverables.figures[0].source_path`）；在 `resources.yaml` 禁用生图且输入为栅格 PNG 时，`inspect_case.py` 准确判定 `image_gen_available: false` 与 `raster_restricted_partial`，诚实 `status: "partial"` 交付通过审计；对 `<image href="data:image/png;base64,...">` 位图套壳 SVG 准确报错拦截；在 `resources.yaml` 启用生图模型时准确识别 `image_gen_available: true`。
+   - **场景 4（提交包合规与卫生预检）**：`python -B submission/scripts/preflight.py submission` 返回 `passed: true`（0 errors, 0 warnings），10 个 UTF-8 纯文本文件，无 `__pycache__`/`.pyc`/二进制文件，全部脚本顶部均设置 `sys.dont_write_bytecode = True`，`SKILL.md` 为 51 行。
+2. **PNG 预览目视验收**：对 `local_tests/previews_v2/` 下渲染的 `s1_series_a.png`、`s1_series_b.png`、`s2_series_b.png`、`s2_series_d.png` 逐张高分辨率查看，确认主副标题、图标与文字间距、图例色块、箭头与边界留白均清晰对齐，无截断、无重叠、无图标裁切。
+3. **兼容回归检查**：同步运行历史 `local_test/run_local_tests.py` 验证 `01-01` ~ `01-04` 全部 0 errors / 0 warnings 通过（旧 `01-05` 未传 `--asset-map-out` 的漏图缺陷被新版审计器准确检出）。
+4. **已知限制**：
+   - 自动 SVG 引擎针对标准矢量节点与 `<text>` 优化；若输入 SVG 使用 `<foreignObject>`、复杂 CSS 级联或将文字转为 `<path>` 轮廓，仍需执行 Agent 在脚本产物上做局部手修。
+   - `pillow-fallback` 渲染器不支持 SVG 滤镜、渐变与弧线命令 `A/a`（容器含 `cairosvg`/`rsvg-convert`/`resvg` 时自动优先使用原生渲染器）。
+   - 栅格生图效果最终受限于运行环境 `environment/resources.yaml` 实际提供的生图模型能力；无生图工具时本 Skill 严格按诚实降级输出 `status: "partial"`。

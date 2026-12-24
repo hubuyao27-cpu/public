@@ -1,731 +1,311 @@
 #!/usr/bin/env python3
-"""Inspect case contract, input files, tabular schemas, SQLite databases, and Python environment.
-
-Produces a compact, machine-readable brief (/app/work/case_brief.json) with minimal stdout
-to preserve agent context and step budget inside Harbor sandboxes.
+"""Profile Harbor case contract, task.md, tabular files, and read-only SQLite DBs.
+Writes /app/work/case_brief.json and compact /app/work/case_brief.md.
 """
-
 from __future__ import annotations
 
-import argparse
-import csv
-import hashlib
-import importlib
-import json
-import math
-import os
-import platform
-import re
-import sqlite3
-import sys
+import argparse, csv, hashlib, importlib, json, math, platform, re, sqlite3, sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 from urllib.parse import quote
 
 sys.dont_write_bytecode = True
 
-SENTINEL_MISSING = {
-    "",
-    "na",
-    "n/a",
-    "nan",
-    "null",
-    "none",
-    "missing",
-    "unknown",
-    "-999",
-    "-9999",
-    "9999",
-    "99999",
-    ".",
-    "-",
-    "--",
-}
-CENSORED_PREFIXES = ("<", "≤", "<=", "nd", "n.d.", "blq", "bdl", "lod", "loq")
-MAX_PROFILE_BYTES = 50 * 1024 * 1024
-UNIT_VALUE_RE = re.compile(
-    r"^\s*([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)\s*([A-Za-z%°µμΩ/][A-Za-z0-9%°µμΩ/^._-]{0,14})\s*$"
-)
-UNICODE_MINUS_TRANS = str.maketrans({"\u2212": "-", "\u2013": "-", "\u2014": "-", "\uff0d": "-"})
+SENTINELS = {""} | set("na n/a nan null none missing unknown -999 -9999 9999 99999 . - --".split())
+CENS_RE = re.compile(r"^(?:<|<=|≤)\s*[\d.]|^nd$|^n\.d\.$|^blq$|^bdl$|^<?\s*lod$|^<?\s*loq$", re.I)
+MAX_BYTES = 50 * 1024 * 1024
+UMINUS = str.maketrans({"\u2212": "-", "\u2013": "-", "\u2014": "-", "\uff0d": "-"})
+THOU_RE = re.compile(r"^[-+]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?$")
+UNIT_RE = re.compile(r"^\s*([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)\s*([A-Za-z%°µμΩ/][A-Za-z0-9%°µμΩ/^._-]{0,14})\s*$")
+FILE_RE = re.compile(r"(?:^/|[/\\]|\.(?:json|jsonl|ndjson|md|csv|tsv|png|jpg|jpeg|pdf|svg|txt|py|sql|html|xlsx|xls|sqlite|db)$)", re.I)
+META_KEYS = {"required_fields", "optional_fields", "required", "properties", "additionalProperties", "type", "$schema", "title", "fields", "files", "required_files", "deliverables", "artifacts", "description", "format", "schema"}
 
+def sanitize_json(o: Any) -> Any:
+    if isinstance(o, dict): return {str(k): sanitize_json(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)): return [sanitize_json(v) for v in o]
+    if isinstance(o, float): return o if math.isfinite(o) else None
+    if isinstance(o, (bytes, bytearray, memoryview)): return f"<BLOB:{len(o)} bytes>"
+    return o[:197] + "..." if (isinstance(o, str) and len(o) > 200) else o
 
-def sanitize_json(obj: Any) -> Any:
-    """Recursively replace NaN/Inf/bytes with RFC 8259 JSON-safe values."""
-    if isinstance(obj, dict):
-        return {str(k): sanitize_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [sanitize_json(v) for v in obj]
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, (bytes, bytearray, memoryview)):
-        return f"<BLOB:{len(obj)} bytes>"
-    if isinstance(obj, str) and len(obj) > 200:
-        return obj[:197] + "..."
-    return obj
-
-
-def read_text_with_fallback(path: Path) -> Tuple[str, str]:
-    raw = path.read_bytes()
+def read_text_fb(p: Path, limit: int | None = None) -> tuple[str, str]:
+    if limit is None:
+        raw = p.read_bytes()
+    else:
+        with p.open("rb") as f: raw = f.read(limit + 1)
+        if len(raw) > limit:
+            raw = raw[:limit]; nl = raw.rfind(b"\n")
+            if nl > 0: raw = raw[: nl + 1]
+            else:
+                while raw and (raw[-1] & 0xC0) == 0x80: raw = raw[:-1]
+                if raw and (raw[-1] & 0x80): raw = raw[:-1]
     for enc in ("utf-8-sig", "utf-8", "gb18030", "cp1252", "latin1"):
-        try:
-            return enc, raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
+        try: return enc, raw.decode(enc)
+        except UnicodeDecodeError: pass
     return "latin1", raw.decode("latin1", errors="replace")
 
-
-def sha256_file(path: Path) -> str:
+def sha256_file(p: Path) -> str:
     h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
+    with p.open("rb") as f:
+        for ch in iter(lambda: f.read(65536), b""): h.update(ch)
     return h.hexdigest()
 
+def probe_env() -> dict[str, Any]:
+    pkgs = {}
+    for n in ("numpy", "pandas", "scipy", "matplotlib", "statsmodels", "sklearn", "openpyxl"):
+        try: pkgs[n] = getattr(importlib.import_module(n), "__version__", "installed")
+        except Exception: pkgs[n] = None
+    return {"python": platform.python_version(), "sqlite3_version": sqlite3.sqlite_version, "packages": pkgs}
 
-def probe_environment() -> Dict[str, Any]:
-    pkgs = ["numpy", "pandas", "scipy", "matplotlib", "statsmodels", "sklearn", "openpyxl", "pyarrow"]
-    versions: Dict[str, Optional[str]] = {}
-    for pkg in pkgs:
-        try:
-            mod = importlib.import_module(pkg)
-            versions[pkg] = getattr(mod, "__version__", "installed")
-        except Exception:
-            versions[pkg] = None
-    return {
-        "python": platform.python_version(),
-        "platform": platform.platform(),
-        "sqlite3_version": sqlite3.sqlite_version,
-        "packages": versions,
-    }
-
-
-def detect_encoding_and_read_lines(path: Path, max_bytes: int = 131072) -> Tuple[str, str]:
-    with path.open("rb") as f:
-        raw = f.read(max_bytes + 1)
-    truncated = len(raw) > max_bytes
-    if truncated:
-        raw = raw[:max_bytes]
-        # Avoid splitting a multi-byte UTF-8/GB18030 character at the truncation boundary
-        last_nl = raw.rfind(b"\n")
-        if last_nl > 0:
-            raw = raw[: last_nl + 1]
-        else:
-            # Trim up to 3 trailing UTF-8 continuation bytes + incomplete lead byte
-            while raw and (raw[-1] & 0xC0) == 0x80:
-                raw = raw[:-1]
-            if raw and (raw[-1] & 0x80) != 0:
-                raw = raw[:-1]
-    for enc in ("utf-8-sig", "utf-8", "gb18030", "cp1252", "latin1"):
-        try:
-            return enc, raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return "latin1", raw.decode("latin1", errors="replace")
-
-
-def detect_delimiter(sample: str, suffix: str) -> str:
-    if suffix.lower() == ".tsv":
-        return "\t"
-    lines = [ln for ln in sample.splitlines() if ln.strip()][:20]
-    if not lines:
-        return ","
-    try:
-        dialect = csv.Sniffer().sniff("\n".join(lines), delimiters=",\t;|")
-        return dialect.delimiter
+def _delim(sample: str, suf: str) -> str:
+    if suf.lower() == ".tsv": return "\t"
+    ls = [ln for ln in sample.splitlines() if ln.strip()][:20]
+    if not ls: return ","
+    try: return csv.Sniffer().sniff("\n".join(ls), delimiters=",\t;|").delimiter
     except Exception:
-        first = lines[0]
-        counts = {d: first.count(d) for d in (",", "\t", ";", "|")}
-        best = max(counts, key=counts.get)
-        return best if counts[best] > 0 else ","
+        cnt = {d: ls[0].count(d) for d in (",", "\t", ";", "|")}
+        b = max(cnt, key=cnt.get); return b if cnt[b] > 0 else ","
 
-
-def parse_finite_float(val: str) -> Optional[float]:
-    s = val.strip().translate(UNICODE_MINUS_TRANS)
-    if not s:
-        return None
-    # Handle standard thousands separator like 1,234.56 (requires nonzero lead digit so 0,125 isn't corrupted 1000x)
-    if re.match(r"^[-+]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?$", s):
-        s = s.replace(",", "")
+def _pfloat(v: str) -> float | None:
+    s = v.strip().translate(UMINUS)
+    if not s: return None
+    if THOU_RE.match(s): s = s.replace(",", "")
     try:
-        fv = float(s)
-        return fv if math.isfinite(fv) else None
-    except ValueError:
-        return None
+        fv = float(s); return fv if math.isfinite(fv) else None
+    except ValueError: return None
 
-
-def is_float(val: str) -> bool:
-    return parse_finite_float(val) is not None
-
-
-def profile_delimited(path: Path) -> Dict[str, Any]:
-    size = path.stat().st_size
-    info: Dict[str, Any] = {
-        "kind": "tabular_delimited",
-        "path": str(path),
-        "size_bytes": size,
-        "sha256": sha256_file(path),
-    }
-    if size == 0:
-        info["status"] = "empty_file"
-        info["row_count"] = 0
-        info["columns"] = []
-        return info
-    if size > MAX_PROFILE_BYTES:
-        info["status"] = "too_large_for_full_scan"
-        return info
-
-    enc, sample = detect_encoding_and_read_lines(path)
-    delim = detect_delimiter(sample, path.suffix)
-    info["encoding"] = enc
-    info["delimiter"] = delim
-
-    rows: List[List[str]] = []
+def profile_delimited(p: Path) -> dict[str, Any]:
+    sz = p.stat().st_size
+    info: dict[str, Any] = {"kind": "tabular_delimited", "path": str(p), "size_bytes": sz, "sha256": sha256_file(p)}
+    if sz == 0: return {**info, "status": "empty_file", "row_count": 0, "columns": []}
+    if sz > MAX_BYTES: return {**info, "status": "too_large_for_full_scan"}
+    enc, sample = read_text_fb(p, 131072); sep = _delim(sample, p.suffix)
+    info.update({"encoding": enc, "delimiter": sep})
     try:
-        with path.open("r", encoding=enc, errors="replace", newline="") as f:
-            reader = csv.reader(f, delimiter=delim)
-            for row in reader:
-                rows.append(row)
-    except Exception as exc:
-        info["status"] = "csv_parse_error"
-        info["error"] = str(exc)
-        return info
-
-    if not rows:
-        info["status"] = "empty_table"
-        info["row_count"] = 0
-        info["columns"] = []
-        return info
-
-    header = [h.strip() for h in rows[0]]
-    data_rows = rows[1:]
-    n_rows = len(data_rows)
-    n_cols = len(header)
-    ragged_rows = sum(1 for r in data_rows if len(r) != n_cols)
-
-    row_tuples = [tuple(c.strip() for c in r) for r in data_rows]
-    exact_duplicates = n_rows - len(set(row_tuples))
-
-    col_profiles: List[Dict[str, Any]] = []
-    for idx, col in enumerate(header):
-        vals = [r[idx].strip() if idx < len(r) else "" for r in data_rows]
-        sentinel_counts: Dict[str, int] = {}
-        censored_count = 0
-        numeric_vals: List[float] = []
-        non_empty_non_sentinel: List[str] = []
-        unit_suffix_counts: Dict[str, int] = {}
-
-        for v in vals:
-            low = v.lower()
-            if low in SENTINEL_MISSING:
-                key = "<EMPTY>" if v == "" else v
-                sentinel_counts[key] = sentinel_counts.get(key, 0) + 1
-                continue
-            if low.startswith(CENSORED_PREFIXES) and not is_float(v):
-                censored_count += 1
-                continue
-            non_empty_non_sentinel.append(v)
-            fv = parse_finite_float(v)
-            if fv is not None:
-                numeric_vals.append(fv)
+        with p.open("r", encoding=enc, errors="replace", newline="") as f: rows = list(csv.reader(f, delimiter=sep))
+    except Exception as exc: return {**info, "status": "csv_parse_error", "error": str(exc)}
+    if not rows: return {**info, "status": "empty_table", "row_count": 0, "columns": []}
+    hdr, data = [h.strip() for h in rows[0]], rows[1:]; nr, nc = len(data), len(hdr); cols = []
+    for idx, col in enumerate(hdr):
+        sents, ucnts, nums, vstrs, cens = {}, {}, [], [], 0
+        for r in data:
+            v = r[idx].strip() if idx < len(r) else ""; low = v.lower()
+            if low in SENTINELS:
+                k = "<EMPTY>" if v == "" else v; sents[k] = sents.get(k, 0) + 1
+            elif CENS_RE.match(v) and _pfloat(v) is None: cens += 1
             else:
-                norm_v = v.translate(UNICODE_MINUS_TRANS)
-                um = UNIT_VALUE_RE.match(norm_v)
-                if um:
-                    u_tok = um.group(2).strip()
-                    unit_suffix_counts[u_tok] = unit_suffix_counts.get(u_tok, 0) + 1
+                vstrs.append(v); fv = _pfloat(v)
+                if fv is not None: nums.append(fv)
+                elif (um := UNIT_RE.match(v.translate(UMINUS))):
+                    u = um.group(2).strip(); ucnts[u] = ucnts.get(u, 0) + 1
+        nv, nn, nu = len(vstrs), len(nums), len(set(vstrs))
+        it = "all_missing" if nv == 0 else "numeric" if nn == nv else "numeric_with_units" if (ucnts and nn + sum(ucnts.values()) >= max(1, int(0.8 * nv))) else "mixed_numeric_text" if nn > 0 else "categorical_or_text"
+        cp: dict[str, Any] = {"name": col, "inferred_type": it, "n_valid": nv, "n_missing_or_sentinel": sum(sents.values()), "sentinel_breakdown": sents, "n_censored_or_lod": cens, "n_unique": nu, "candidate_key": bool(nr > 0 and nu == nr and not sents)}
+        if ucnts:
+            cp["detected_unit_suffixes"] = ucnts
+            if len(ucnts) > 1 or (len(ucnts) == 1 and nn > 0): cp["mixed_units_suspected"] = True
+        if nn > 0:
+            sn = sorted(nums); m = nn // 2
+            cp.update({"numeric_min": sn[0], "numeric_max": sn[-1], "numeric_median": (sn[m - 1] + sn[m]) / 2.0 if nn % 2 == 0 else sn[m], "n_zeros": sum(x == 0.0 for x in nums)})
+            if nn < nv: cp["non_numeric_samples"] = [v[:80] for v in vstrs if _pfloat(v) is None][:5]
+        else: cp["sample_values"] = [v[:80] for v in list(dict.fromkeys(vstrs))[:5]]
+        cols.append(cp)
+    return {**info, "status": "ok", "row_count": nr, "col_count": nc, "ragged_rows": sum(len(r) != nc for r in data), "exact_duplicate_rows": nr - len({tuple(c.strip() for c in r) for r in data}), "columns": cols, "sample_rows": [{k: v[:100] for k, v in zip(hdr, r)} for r in data[:3]]}
 
-        n_valid = len(non_empty_non_sentinel)
-        n_num = len(numeric_vals)
-        n_unique = len(set(non_empty_non_sentinel))
-        if n_valid == 0:
-            inferred_type = "all_missing"
-        elif n_num == n_valid:
-            inferred_type = "numeric"
-        elif unit_suffix_counts and (n_num + sum(unit_suffix_counts.values())) >= max(1, int(0.8 * n_valid)):
-            inferred_type = "numeric_with_units"
-        elif n_num > 0:
-            inferred_type = "mixed_numeric_text"
-        else:
-            inferred_type = "categorical_or_text"
-
-        cp: Dict[str, Any] = {
-            "name": col,
-            "inferred_type": inferred_type,
-            "n_valid": n_valid,
-            "n_missing_or_sentinel": sum(sentinel_counts.values()),
-            "sentinel_breakdown": sentinel_counts,
-            "n_censored_or_lod": censored_count,
-            "n_unique": n_unique,
-            "candidate_key": bool(n_rows > 0 and n_unique == n_rows and sum(sentinel_counts.values()) == 0),
-        }
-        if unit_suffix_counts:
-            cp["detected_unit_suffixes"] = unit_suffix_counts
-            if len(unit_suffix_counts) > 1:
-                cp["mixed_units_suspected"] = True
-        if n_num > 0:
-            s_nums = sorted(numeric_vals)
-            cp["numeric_min"] = s_nums[0]
-            cp["numeric_max"] = s_nums[-1]
-            mid = n_num // 2
-            cp["numeric_median"] = (s_nums[mid - 1] + s_nums[mid]) / 2.0 if n_num % 2 == 0 else s_nums[mid]
-            cp["n_zeros"] = sum(1 for x in numeric_vals if x == 0.0)
-            if n_num < n_valid:
-                bad_samples = [v[:120] for v in non_empty_non_sentinel if not is_float(v)][:5]
-                cp["non_numeric_samples"] = bad_samples
-        else:
-            cp["sample_values"] = [v[:120] for v in list(dict.fromkeys(non_empty_non_sentinel))[:5]]
-        col_profiles.append(cp)
-
-    info.update(
-        {
-            "status": "ok",
-            "row_count": n_rows,
-            "col_count": n_cols,
-            "ragged_rows": ragged_rows,
-            "exact_duplicate_rows": exact_duplicates,
-            "columns": col_profiles,
-            "sample_rows": [{k: (v[:120] if isinstance(v, str) else v) for k, v in zip(header, r)} for r in data_rows[:3]],
-        }
-    )
-    return info
-
-
-def profile_sqlite(path: Path) -> Dict[str, Any]:
-    info: Dict[str, Any] = {
-        "kind": "sqlite_database",
-        "path": str(path),
-        "size_bytes": path.stat().st_size,
-        "sha256": sha256_file(path),
-        "tables": [],
-    }
-    if path.stat().st_size == 0:
-        info["status"] = "empty_file"
-        info["error"] = "SQLite file is 0 bytes."
-        return info
-
-    encoded_path = quote(path.resolve().as_posix(), safe="/:")
-    conn = None
-    last_exc: Optional[Exception] = None
-    for uri in (f"file:{encoded_path}?mode=ro", f"file:{encoded_path}?mode=ro&immutable=1"):
+def profile_sqlite(p: Path) -> dict[str, Any]:
+    info: dict[str, Any] = {"kind": "sqlite_database", "path": str(p), "size_bytes": p.stat().st_size, "sha256": sha256_file(p), "tables": []}
+    if p.stat().st_size == 0: return {**info, "status": "empty_file", "error": "SQLite file is 0 bytes."}
+    ep = quote(p.resolve().as_posix(), safe="/:"); conn, last_exc = None, None
+    for uri in (f"file:{ep}?mode=ro", f"file:{ep}?mode=ro&immutable=1"):
+        cand = None
         try:
-            cand = sqlite3.connect(uri, uri=True)
-            cand.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
-            conn = cand
-            if "immutable=1" in uri:
-                info["read_mode"] = "ro_immutable_fallback"
+            cand = sqlite3.connect(uri, uri=True); cand.execute("PRAGMA query_only = ON")
+            cand.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall(); conn = cand
+            if "immutable=1" in uri: info["read_mode"] = "ro_immutable_fallback"
             break
         except Exception as exc:
             last_exc = exc
-            try:
-                cand.close()  # type: ignore[name-defined]
-            except Exception:
-                pass
-    if conn is None:
-        info["status"] = "corrupt_or_unreadable_db" if isinstance(last_exc, sqlite3.DatabaseError) else "open_error"
-        info["error"] = str(last_exc)
-        return info
-
+            if cand:
+                try: cand.close()
+                except Exception: pass
+    if conn is None: return {**info, "status": "corrupt_or_unreadable_db" if isinstance(last_exc, sqlite3.DatabaseError) else "open_error", "error": str(last_exc)}
     try:
         cur = conn.cursor()
-        cur.execute(
-            "SELECT type, name, sql FROM sqlite_master "
-            "WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name"
-        )
-        objs = cur.fetchall()
-        if not objs:
-            info["status"] = "empty_database"
-            info["warning"] = "SQLite database opened read-only but contains 0 user tables or views."
-            return info
-
-        for obj_type, name, ddl in objs:
-            qname = '"' + name.replace('"', '""') + '"'
+        objs = cur.execute("SELECT type, name, sql FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name").fetchall()
+        if not objs: return {**info, "status": "empty_database", "warning": "0 user tables/views."}
+        for ot, name, ddl in objs:
+            qn = '"' + name.replace('"', '""') + '"'
             try:
-                cur.execute(f"PRAGMA table_info({qname})")
-                cols_meta = cur.fetchall()
-                cur.execute(f"SELECT COUNT(*) FROM {qname}")
-                row_count = cur.fetchone()[0]
-                col_names = [c[1] for c in cols_meta]
-                col_info = []
-                for cid, cname, ctype, notnull, dflt, pk in cols_meta:
-                    qc = '"' + cname.replace('"', '""') + '"'
-                    cur.execute(f"SELECT COUNT(*) FROM {qname} WHERE {qc} IS NULL OR TRIM(CAST({qc} AS TEXT)) = ''")
-                    n_null = cur.fetchone()[0]
-                    cur.execute(f"SELECT typeof({qc}), COUNT(*) FROM {qname} GROUP BY typeof({qc})")
-                    type_counts = {str(t): int(cnt) for t, cnt in cur.fetchall()}
-                    non_null_types = {t for t in type_counts if t != "null"}
-                    mixed_storage = bool(
-                        ("text" in non_null_types) and bool(non_null_types & {"integer", "real"})
-                    )
-                    col_rec: Dict[str, Any] = {
-                        "name": cname,
-                        "declared_type": ctype or "",
-                        "primary_key": bool(pk),
-                        "n_null_or_blank": n_null,
-                        "sqlite_storage_types": type_counts,
-                    }
-                    if mixed_storage:
-                        col_rec["mixed_storage_types"] = True
-                    col_info.append(col_rec)
-                cur.execute(f"SELECT * FROM {qname} LIMIT 3")
-                samples = [sanitize_json(dict(zip(col_names, r))) for r in cur.fetchall()]
-                info["tables"].append(
-                    {
-                        "object_type": obj_type,
-                        "name": name,
-                        "row_count": row_count,
-                        "columns": col_info,
-                        "ddl": ddl,
-                        "sample_rows": samples,
-                    }
-                )
-            except Exception as exc:
-                info["tables"].append({"object_type": obj_type, "name": name, "error": str(exc)})
+                cm = cur.execute(f"PRAGMA table_info({qn})").fetchall()
+                rc = int(cur.execute(f"SELECT COUNT(*) FROM {qn}").fetchone()[0])
+                ci = []
+                for _, cn, ct, _, _, pk in cm:
+                    qc = '"' + cn.replace('"', '""') + '"'
+                    nnul = int(cur.execute(f"SELECT COUNT(*) FROM {qn} WHERE {qc} IS NULL OR TRIM(CAST({qc} AS TEXT))=''").fetchone()[0])
+                    tc = {str(t): int(n) for t, n in cur.execute(f"SELECT typeof({qc}), COUNT(*) FROM {qn} GROUP BY typeof({qc})").fetchall()}
+                    rec: dict[str, Any] = {"name": cn, "declared_type": ct or "", "primary_key": bool(pk), "n_null_or_blank": nnul, "sqlite_storage_types": tc}
+                    if "text" in tc and (set(tc) & {"integer", "real"}): rec["mixed_storage_types"] = True
+                    ci.append(rec)
+                cnames = [c[1] for c in cm]
+                samps = [sanitize_json(dict(zip(cnames, r))) for r in cur.execute(f"SELECT * FROM {qn} LIMIT 3").fetchall()]
+                info["tables"].append({"object_type": ot, "name": name, "row_count": rc, "columns": ci, "ddl": ddl, "sample_rows": samps})
+            except Exception as exc: info["tables"].append({"object_type": ot, "name": name, "error": str(exc)})
         info["status"] = "ok"
-    except Exception as exc:
-        info["status"] = "corrupt_or_unreadable_db"
-        info["error"] = str(exc)
-    finally:
-        conn.close()
+    except Exception as exc: info.update({"status": "corrupt_or_unreadable_db", "error": str(exc)})
+    finally: conn.close()
     return info
 
-
-def profile_json_file(path: Path) -> Dict[str, Any]:
-    info: Dict[str, Any] = {
-        "kind": "json",
-        "path": str(path),
-        "size_bytes": path.stat().st_size,
-        "sha256": sha256_file(path),
-    }
+def profile_json_any(p: Path, is_jsonl: bool) -> dict[str, Any]:
+    info: dict[str, Any] = {"kind": "jsonl" if is_jsonl else "json", "path": str(p), "size_bytes": p.stat().st_size, "sha256": sha256_file(p)}
+    if p.stat().st_size == 0: return {**info, "status": "empty_file", "row_count": 0}
     try:
-        _, raw_txt = read_text_with_fallback(path)
-        data = json.loads(raw_txt)
-        if isinstance(data, dict):
-            info["top_level_type"] = "object"
-            info["top_level_keys"] = list(data.keys())[:30]
-        elif isinstance(data, list):
-            info["top_level_type"] = "array"
-            info["length"] = len(data)
-            if data and isinstance(data[0], dict):
-                info["item_keys"] = list(data[0].keys())[:30]
-        else:
-            info["top_level_type"] = type(data).__name__
-        info["status"] = "ok"
-    except Exception as exc:
-        info["status"] = "parse_error"
-        info["error"] = str(exc)
-    return info
+        enc, txt = read_text_fb(p); info["encoding"] = enc
+        if is_jsonl:
+            recs, errs, keys = [], 0, []
+            for ln in txt.splitlines():
+                if not ln.strip(): continue
+                try:
+                    o = json.loads(ln)
+                    if isinstance(o, dict):
+                        recs.append(o); keys.extend(str(k) for k in o if str(k) not in keys)
+                    else: errs += 1
+                except Exception: errs += 1
+            return {**info, "status": "ok", "row_count": len(recs), "parse_errors": errs, "columns": keys[:40], "sample_rows": [sanitize_json(r) for r in recs[:3]]}
+        d = json.loads(txt)
+        if isinstance(d, dict): return {**info, "status": "ok", "top_level_type": "object", "top_level_keys": list(d.keys())[:30]}
+        if isinstance(d, list): return {**info, "status": "ok", "top_level_type": "array", "length": len(d), **({"item_keys": list(d[0].keys())[:30]} if d and isinstance(d[0], dict) else {})}
+        return {**info, "status": "ok", "top_level_type": type(d).__name__}
+    except Exception as exc: return {**info, "status": "parse_error", "error": str(exc)}
 
-
-def profile_jsonl_file(path: Path) -> Dict[str, Any]:
-    info: Dict[str, Any] = {
-        "kind": "jsonl",
-        "path": str(path),
-        "size_bytes": path.stat().st_size,
-        "sha256": sha256_file(path),
-    }
-    if path.stat().st_size == 0:
-        info["status"] = "empty_file"
-        info["row_count"] = 0
-        return info
-    try:
-        enc, raw_txt = read_text_with_fallback(path)
-        info["encoding"] = enc
-        records: List[Dict[str, Any]] = []
-        parse_errors = 0
-        all_keys: List[str] = []
-        seen_keys = set()
-        for line in raw_txt.splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                obj = json.loads(s)
-                if isinstance(obj, dict):
-                    records.append(obj)
-                    for k in obj.keys():
-                        if k not in seen_keys:
-                            seen_keys.add(k)
-                            all_keys.append(str(k))
-                else:
-                    parse_errors += 1
-            except Exception:
-                parse_errors += 1
-        info.update(
-            {
-                "status": "ok",
-                "row_count": len(records),
-                "parse_errors": parse_errors,
-                "columns": all_keys[:40],
-                "sample_rows": [sanitize_json(r) for r in records[:3]],
-            }
-        )
-    except Exception as exc:
-        info["status"] = "parse_error"
-        info["error"] = str(exc)
-    return info
-
-
-def profile_excel(path: Path) -> Dict[str, Any]:
-    info: Dict[str, Any] = {
-        "kind": "excel",
-        "path": str(path),
-        "size_bytes": path.stat().st_size,
-        "sha256": sha256_file(path),
-    }
+def profile_excel(p: Path) -> dict[str, Any]:
+    info: dict[str, Any] = {"kind": "excel", "path": str(p), "size_bytes": p.stat().st_size, "sha256": sha256_file(p)}
     try:
         import pandas as pd  # type: ignore
+        xl = pd.ExcelFile(p)
+        sheets = [{"sheet": sn, "row_count": len(df := xl.parse(sn, dtype=str, keep_default_na=False, na_values=[""])), "col_count": len(df.columns), "columns": [str(c) for c in df.columns], "null_counts": {str(c): int(df[c].isna().sum()) for c in df.columns}} for sn in xl.sheet_names]
+        return {**info, "status": "ok", "sheets": sheets}
+    except Exception as exc: return {**info, "status": "excel_read_error", "error": str(exc)}
 
-        xl = pd.ExcelFile(path)
-        sheets = []
-        for sname in xl.sheet_names:
-            df = xl.parse(sname, dtype=str, keep_default_na=False, na_values=[""])
-            sheets.append(
-                {
-                    "sheet": sname,
-                    "row_count": int(len(df)),
-                    "col_count": int(len(df.columns)),
-                    "columns": [str(c) for c in df.columns],
-                    "null_counts": {str(c): int(df[c].isna().sum()) for c in df.columns},
-                }
-            )
-        info["status"] = "ok"
-        info["sheets"] = sheets
-    except Exception as exc:
-        info["status"] = "excel_read_error"
-        info["error"] = str(exc)
-    return info
+def _is_file(s: str) -> bool:
+    st = s.strip(); return bool(st and " " not in st and FILE_RE.search(st))
 
+def parse_contract_requirements(c: Any) -> tuple[list[str], list[str]]:
+    rf, rfl = [], []
+    if isinstance(c, list):
+        for it in c:
+            if isinstance(it, str): (rfl if _is_file(it) else rf).append(it)
+            elif isinstance(it, dict):
+                p = it.get("path") or it.get("file") or it.get("filename")
+                if p: rfl.append(str(p))
+                elif it.get("name"): (rfl if _is_file(str(it["name"])) else rf).append(str(it["name"]))
+        return list(dict.fromkeys(rf)), list(dict.fromkeys(rfl))
+    if not isinstance(c, dict): return [], []
+    for fk in ("required_files", "files", "deliverables", "artifacts"):
+        v = c.get(fk)
+        if isinstance(v, list):
+            for it in v:
+                p = it if isinstance(it, str) else (it.get("path") or it.get("file") or it.get("filename") or it.get("name") if isinstance(it, dict) else None)
+                if p: rfl.append(str(p))
+        elif isinstance(v, dict):
+            for k, val in v.items():
+                rfl.append(str(val.get("path") or val.get("file") or val.get("filename") or k) if isinstance(val, dict) else (val if isinstance(val, str) and _is_file(val) else str(k)))
+    for k in ("required_fields", "required"):
+        if isinstance(c.get(k), list): rf.extend(str(x) for x in c[k])
+    fld = c.get("fields")
+    if isinstance(fld, dict): rf.extend(str(k) for k in fld)
+    elif isinstance(fld, list): rf.extend(str(it["name"] if isinstance(it, dict) else it) for it in fld if isinstance(it, str) or (isinstance(it, dict) and it.get("name")))
+    if isinstance(c.get("properties"), dict) and not rf: rf.extend(str(k) for k in c["properties"])
+    if isinstance(c.get("schema"), dict):
+        sf, sfl = parse_contract_requirements(c["schema"]); rf.extend(sf); rfl.extend(sfl)
+    if not rf: rf.extend(str(k) for k in c if k not in META_KEYS)
+    return list(dict.fromkeys(rf)), list(dict.fromkeys(rfl))
 
-FILE_PATH_LIKE_RE = re.compile(
-    r"(?:^/|[/\\]|\.(?:json|jsonl|ndjson|md|csv|tsv|png|jpg|jpeg|pdf|svg|txt|py|sql|html|xlsx|xls|sqlite|db)$)",
-    re.I,
-)
-
-
-def _looks_like_file_path(s: str) -> bool:
-    st = s.strip()
-    if not st or " " in st:
-        return False
-    return bool(FILE_PATH_LIKE_RE.search(st))
-
-
-def parse_contract_requirements(contract: Any) -> Tuple[List[str], List[str]]:
-    """Extract normalized required_fields and required_files across common Harbor contract schemas."""
-    req_fields: List[str] = []
-    req_files: List[str] = []
-    if isinstance(contract, list):
-        for item in contract:
-            if isinstance(item, str):
-                if _looks_like_file_path(item):
-                    req_files.append(item)
-                else:
-                    req_fields.append(item)
-            elif isinstance(item, dict):
-                if item.get("path") or item.get("file") or item.get("filename"):
-                    req_files.append(str(item.get("path") or item.get("file") or item.get("filename")))
-                elif item.get("name"):
-                    nm = str(item["name"])
-                    if _looks_like_file_path(nm):
-                        req_files.append(nm)
-                    else:
-                        req_fields.append(nm)
-        return list(dict.fromkeys(req_fields)), list(dict.fromkeys(req_files))
-    if not isinstance(contract, dict):
-        return [], []
-
-    # File requirements
-    for fkey in ("required_files", "files", "deliverables", "artifacts"):
-        val = contract.get(fkey)
-        if isinstance(val, list):
-            for item in val:
-                if isinstance(item, str):
-                    req_files.append(item)
-                elif isinstance(item, dict):
-                    p = item.get("path") or item.get("file") or item.get("filename") or item.get("name")
-                    if p:
-                        req_files.append(str(p))
-        elif isinstance(val, dict):
-            for k, v in val.items():
-                if isinstance(v, dict):
-                    p = v.get("path") or v.get("file") or v.get("filename") or k
-                    req_files.append(str(p))
-                elif isinstance(v, str) and _looks_like_file_path(v):
-                    req_files.append(v)
-                else:
-                    req_files.append(str(k))
-
-    # Field requirements: required_fields, JSON Schema required/properties, fields dict/list
-    if isinstance(contract.get("required_fields"), list):
-        req_fields.extend(str(x) for x in contract["required_fields"])
-    if isinstance(contract.get("required"), list):
-        req_fields.extend(str(x) for x in contract["required"])
-    if isinstance(contract.get("fields"), dict):
-        req_fields.extend(str(k) for k in contract["fields"].keys())
-    elif isinstance(contract.get("fields"), list):
-        for item in contract["fields"]:
-            if isinstance(item, str):
-                req_fields.append(item)
-            elif isinstance(item, dict) and item.get("name"):
-                req_fields.append(str(item["name"]))
-    if isinstance(contract.get("properties"), dict) and not req_fields:
-        req_fields.extend(str(k) for k in contract["properties"].keys())
-    if isinstance(contract.get("schema"), dict):
-        sub_fields, sub_files = parse_contract_requirements(contract["schema"])
-        req_fields.extend(sub_fields)
-        req_files.extend(sub_files)
-
-    if not req_fields:
-        meta_keys = {
-            "required_fields",
-            "optional_fields",
-            "required",
-            "properties",
-            "additionalProperties",
-            "type",
-            "$schema",
-            "title",
-            "fields",
-            "files",
-            "required_files",
-            "deliverables",
-            "artifacts",
-            "description",
-            "format",
-            "schema",
-        }
-        for k in contract.keys():
-            if k not in meta_keys:
-                req_fields.append(str(k))
-
-    return list(dict.fromkeys(req_fields)), list(dict.fromkeys(req_files))
-
-
-def extract_contract(case_obj: Dict[str, Any]) -> Dict[str, Any]:
-    contract = case_obj.get("output_contract")
-    if contract is None:
-        contract = case_obj.get("expected_output")
-    if contract is None:
-        contract = {}
-    req_fields, req_files = parse_contract_requirements(contract)
-    return {
-        "case_id": case_obj.get("case_id") or case_obj.get("id") or "unknown",
-        "title": case_obj.get("title") or case_obj.get("name") or "",
-        "output_contract": contract,
-        "required_fields": req_fields,
-        "required_files": req_files,
-        "case_keys": list(case_obj.keys()),
-    }
-
+def render_brief_md(b: dict[str, Any]) -> str:
+    c, env = b["contract"], b["environment"]
+    pkgs = " ".join(f"{k}={v}" for k, v in env["packages"].items() if v)
+    out = [f"# Case Brief: `{c['case_id']}`", f"- Required fields: `{c['required_fields']}` | Required files: `{c['required_files']}`", f"- Env: Py {env['python']} | SQLite {env['sqlite3_version']} | {pkgs}", "", "## Inputs"]
+    for f in b["input_files"]:
+        rel, k, sha = f["relative_path"], f.get("kind"), (f.get("sha256") or "")[:12]
+        if k == "tabular_delimited":
+            out.append(f"### `{rel}` ({f.get('row_count')}x{f.get('col_count')}, enc=`{f.get('encoding')}`, sep=`{repr(f.get('delimiter'))}`, dups={f.get('exact_duplicate_rows')}, sha={sha})")
+            if f.get("status") != "ok": out.append(f"- Status: `{f.get('status')}` {f.get('error', '')}"); continue
+            out.extend(["| Col | Type | V/M/LOD | Uniq | Range / Alerts |", "|---|---|---|---|---|"])
+            for cp in f.get("columns", [])[:40]:
+                al = ([f"[{cp['numeric_min']},{cp['numeric_max']}] 0s={cp.get('n_zeros',0)}"] if cp.get("numeric_min") is not None else [f"ex={cp['sample_values'][:3]}"] if cp.get("sample_values") else [])
+                if cp.get("mixed_units_suspected"): al.append(f"MIXED_UNITS:{cp.get('detected_unit_suffixes')}")
+                elif cp.get("detected_unit_suffixes"): al.append(f"units:{cp.get('detected_unit_suffixes')}")
+                if cp.get("sentinel_breakdown"): al.append(f"sent:{dict(list(cp['sentinel_breakdown'].items())[:3])}")
+                out.append(f"| `{cp['name']}` | {cp['inferred_type']} | {cp['n_valid']}/{cp['n_missing_or_sentinel']}/{cp['n_censored_or_lod']} | {cp['n_unique']} | {'; '.join(al)[:105]} |")
+        elif k == "sqlite_database":
+            out.append(f"### `{rel}` (SQLite, status=`{f.get('status')}`, sha={sha})")
+            if f.get("error") or f.get("warning"): out.append(f"- Note: {f.get('error') or f.get('warning')}")
+            for t in f.get("tables", [])[:15]:
+                if t.get("error"): out.append(f"- `{t['name']}` ERROR: {t['error']}"); continue
+                mc = [f"{x['name']}:{x['sqlite_storage_types']}" for x in t.get("columns", []) if x.get("mixed_storage_types")]
+                out.append(f"- **{t['object_type']} `{t['name']}`** ({t['row_count']} rows)" + (f" | **TYPEOF_MIXED**: {', '.join(mc)}" if mc else ""))
+                if t.get("ddl"): out.append(f"  - DDL: `{' '.join(str(t['ddl']).split())[:190]}`")
+                if t.get("sample_rows"): out.append(f"  - Row0: `{json.dumps(t['sample_rows'][0], ensure_ascii=False)[:150]}`")
+        elif k == "excel": out.append(f"- Excel `{rel}` (sheets={[s['sheet'] for s in f.get('sheets', [])[:8]]}, sha={sha})")
+        elif k in ("json", "jsonl") and rel != "case.json": out.append(f"- {k.upper()} `{rel}` (status={f.get('status')}, sha={sha})")
+        elif k == "text_or_other": out.append(f"- `{rel}` ({f.get('size_bytes')}B, sha={sha})" + (f" — `{f['preview']}`" if f.get("preview") else ""))
+    if b.get("warnings"): out.extend(["", "## Warnings"] + [f"- {w}" for w in b["warnings"]])
+    return "\n".join(out) + "\n"
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Profile Harbor case inputs, tabular files, and SQLite DBs.")
-    parser.add_argument("--case", default="/input/case.json", help="Path to case.json")
-    parser.add_argument("--task", default="/input/task.md", help="Path to task.md")
-    parser.add_argument("--input-dir", default="/input", help="Input root directory to scan")
-    parser.add_argument("--out", default="/app/work/case_brief.json", help="Output brief JSON path")
-    args = parser.parse_args()
+    ap = argparse.ArgumentParser(description="Profile Harbor case contract, tabular files, and SQLite DBs.")
+    ap.add_argument("--case", default="/input/case.json"); ap.add_argument("--task", default="/input/task.md")
+    ap.add_argument("--input-dir", default="/input"); ap.add_argument("--out", default="/app/work/case_brief.json")
+    ap.add_argument("--out-md", default=None)
+    args = ap.parse_args()
+    out_p, out_md = Path(args.out), Path(args.out_md) if args.out_md else Path(args.out).with_suffix(".md")
+    out_p.parent.mkdir(parents=True, exist_ok=True); out_md.parent.mkdir(parents=True, exist_ok=True)
 
-    case_path = Path(args.case)
-    task_path = Path(args.task)
-    input_dir = Path(args.input_dir)
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    case_obj: Dict[str, Any] = {}
-    warnings: List[str] = []
-    if case_path.exists():
+    case_obj, warns = {}, []
+    cp, tp, idir = Path(args.case), Path(args.task), Path(args.input_dir)
+    if cp.exists():
         try:
-            _, case_txt = read_text_with_fallback(case_path)
-            parsed_case = json.loads(case_txt)
-            if isinstance(parsed_case, dict):
-                case_obj = parsed_case
+            d = json.loads(read_text_fb(cp)[1])
+            if isinstance(d, dict): case_obj = d
+            else: warns.append(f"Expected JSON object in {cp}, got {type(d).__name__}.")
+        except Exception as exc: warns.append(f"Failed to parse {cp}: {exc}")
+    else: warns.append(f"Case file not found: {cp}")
+    task_prev = read_text_fb(tp)[1][:2000] if tp.exists() else ""
+    if not tp.exists(): warns.append(f"Task markdown not found: {tp}")
+
+    disc = []
+    if idir.exists():
+        for p in sorted(idir.rglob("*")):
+            if not p.is_file(): continue
+            rel, suf = str(p.relative_to(idir)).replace("\\", "/"), p.suffix.lower()
+            if suf in (".csv", ".tsv", ".dat"): pr = profile_delimited(p)
+            elif suf in (".sqlite", ".sqlite3", ".db"): pr = profile_sqlite(p)
+            elif suf in (".xlsx", ".xls"): pr = profile_excel(p)
+            elif suf in (".jsonl", ".ndjson"): pr = profile_json_any(p, True)
+            elif suf == ".json": pr = profile_json_any(p, False)
             else:
-                warnings.append(f"Expected JSON object in {case_path}, got {type(parsed_case).__name__}.")
-        except Exception as exc:
-            warnings.append(f"Failed to parse {case_path}: {exc}")
-    else:
-        warnings.append(f"Case file not found: {case_path}")
+                pr = {"kind": "text_or_other", "path": str(p), "size_bytes": p.stat().st_size, "sha256": sha256_file(p) if p.stat().st_size <= MAX_BYTES else None, "status": "listed"}
+                if suf in (".md", ".txt", ".yaml", ".yml", ".sql") and rel != "task.md" and p.stat().st_size <= 65536:
+                    pr["preview"] = " ".join(read_text_fb(p)[1].split())[:150]
+            pr["relative_path"] = rel; disc.append(pr)
+    else: warns.append(f"Input directory not found: {idir}")
 
-    task_preview = ""
-    if task_path.exists():
-        _, text = read_text_with_fallback(task_path)
-        task_preview = text[:2000]
-    else:
-        warnings.append(f"Task markdown not found: {task_path}")
+    rc = case_obj.get("output_contract")
+    if rc is None: rc = case_obj.get("expected_output") or {}
+    rf, rfl = parse_contract_requirements(rc)
+    brief = sanitize_json({"contract": {"case_id": case_obj.get("case_id") or case_obj.get("id") or "unknown", "title": case_obj.get("title") or case_obj.get("name") or "", "output_contract": rc, "required_fields": rf, "required_files": rfl, "case_keys": list(case_obj.keys())}, "environment": probe_env(), "task_preview": task_prev, "input_files": disc, "warnings": warns})
+    out_p.write_text(json.dumps(brief, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+    out_md.write_text(render_brief_md(brief), encoding="utf-8")
 
-    discovered: List[Dict[str, Any]] = []
-    if input_dir.exists():
-        for p in sorted(input_dir.rglob("*")):
-            if not p.is_file():
-                continue
-            rel = str(p.relative_to(input_dir)).replace("\\", "/")
-            suf = p.suffix.lower()
-            if suf in (".csv", ".tsv", ".dat"):
-                prof = profile_delimited(p)
-            elif suf in (".sqlite", ".sqlite3", ".db"):
-                prof = profile_sqlite(p)
-            elif suf in (".xlsx", ".xls"):
-                prof = profile_excel(p)
-            elif suf in (".jsonl", ".ndjson"):
-                prof = profile_jsonl_file(p)
-            elif suf == ".json":
-                prof = profile_json_file(p)
-            else:
-                prof = {
-                    "kind": "text_or_other",
-                    "path": str(p),
-                    "size_bytes": p.stat().st_size,
-                    "sha256": sha256_file(p) if p.stat().st_size <= MAX_PROFILE_BYTES else None,
-                    "status": "listed",
-                }
-            prof["relative_path"] = rel
-            discovered.append(prof)
-    else:
-        warnings.append(f"Input directory not found: {input_dir}")
-
-    brief = {
-        "contract": extract_contract(case_obj),
-        "environment": probe_environment(),
-        "task_preview": task_preview,
-        "input_files": discovered,
-        "warnings": warnings,
-    }
-    out_path.write_text(json.dumps(sanitize_json(brief), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-
-    # Concise stdout summary (trajectory-budget friendly, capped at 20 lines)
-    tabular_n = sum(1 for f in discovered if f.get("kind") in ("tabular_delimited", "excel", "jsonl"))
-    sqlite_n = sum(1 for f in discovered if f.get("kind") == "sqlite_database")
-    print(f"[inspect_case] case_id={brief['contract']['case_id']} files={len(discovered)} tabular={tabular_n} sqlite={sqlite_n}")
-    shown = 0
-    for f in discovered:
-        if shown >= 20:
-            print(f"  ... ({len(discovered) - shown} more files omitted; see {out_path})")
-            break
-        kind = f.get("kind")
-        if kind == "tabular_delimited":
-            print(
-                f"  - CSV/TSV {f['relative_path']}: rows={f.get('row_count')} cols={f.get('col_count')} "
-                f"dups={f.get('exact_duplicate_rows')} enc={f.get('encoding')}"
-            )
-            shown += 1
-        elif kind == "sqlite_database":
-            tnames = [f"{t['name']}({t.get('row_count', '?')})" for t in f.get("tables", [])[:12]]
-            extra = f", +{len(f.get('tables', [])) - 12} more" if len(f.get("tables", [])) > 12 else ""
-            print(f"  - SQLite {f['relative_path']}: status={f.get('status')} tables=[{', '.join(tnames)}{extra}]")
-            shown += 1
-        elif kind == "excel":
-            snames = [f"{s['sheet']}({s['row_count']}x{s['col_count']})" for s in f.get("sheets", [])[:8]]
-            print(f"  - Excel {f['relative_path']}: status={f.get('status')} sheets=[{', '.join(snames)}]")
-            shown += 1
-        elif kind == "jsonl":
-            print(f"  - JSONL {f['relative_path']}: rows={f.get('row_count')} cols={len(f.get('columns', []))}")
-            shown += 1
-        elif kind == "json" and f["relative_path"] != "case.json":
-            print(f"  - JSON {f['relative_path']}: type={f.get('top_level_type')} status={f.get('status')}")
-            shown += 1
-    print(f"[inspect_case] wrote {out_path}")
+    tn = sum(f.get("kind") in ("tabular_delimited", "excel", "jsonl") for f in disc)
+    sn = sum(f.get("kind") == "sqlite_database" for f in disc)
+    print(f"[inspect_case] case_id={brief['contract']['case_id']} files={len(disc)} tabular={tn} sqlite={sn}")
+    for f in disc[:12]:
+        k = f.get("kind")
+        if k == "tabular_delimited": print(f"  - CSV/TSV {f['relative_path']}: {f.get('row_count')}x{f.get('col_count')} dups={f.get('exact_duplicate_rows')} enc={f.get('encoding')}")
+        elif k == "sqlite_database":
+            tlist = [f"{t['name']}({t.get('row_count', '?')})" for t in f.get("tables", [])[:10]]
+            print(f"  - SQLite {f['relative_path']}: status={f.get('status')} tables={tlist}")
+    print(f"[inspect_case] wrote {out_p} & {out_md}")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

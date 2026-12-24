@@ -3,6 +3,10 @@
 
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 import csv
 import importlib.util
@@ -15,6 +19,45 @@ from typing import Any
 
 SVG_NS = "http://www.w3.org/2000/svg"
 XLINK_NS = "http://www.w3.org/1999/xlink"
+
+NON_SCI_TOKEN_RE = re.compile(
+    r"(?:^|[_\-\s:/])("
+    r"legend|key|swatch|decor|decoration|ornament|background|bg|canvas|"
+    r"frame|border|watermark|caption[-_]?box|title[-_]?bar|header[-_]?bg|"
+    r"footer[-_]?bg|panel[-_]?bg|non[-_]?scientific"
+    r")(?:$|[_\-\s:/])",
+    re.IGNORECASE,
+)
+
+IMAGE_GEN_KEYWORDS = (
+    "image_gen",
+    "image-gen",
+    "image_generation",
+    "image-generation",
+    "text_to_image",
+    "text-to-image",
+    "img2img",
+    "image_edit",
+    "image-edit",
+    "dalle",
+    "dall-e",
+    "gpt-image",
+    "imagen",
+    "flux",
+    "sdxl",
+    "stable-diffusion",
+    "stable_diffusion",
+    "nano-banana",
+    "nano_banana",
+    "midjourney",
+    "kolors",
+    "wanx",
+    "cogview",
+    "seedream",
+    "jimeng",
+    "ideogram",
+    "recraft",
+)
 
 
 def local_tag(tag: str) -> str:
@@ -101,6 +144,64 @@ def extract_text_content(elem: ET.Element) -> str:
     return " ".join(parts).strip()
 
 
+def elem_metadata_text(elem: ET.Element) -> str:
+    parts = [
+        elem.get("id") or "",
+        elem.get("class") or "",
+        elem.get("data-role") or "",
+        elem.get("data-type") or "",
+        elem.get("aria-label") or "",
+    ]
+    return " ".join(p for p in parts if p)
+
+
+def classify_shape_role(
+    elem: ET.Element,
+    parent_map: dict[ET.Element, ET.Element],
+    w: float,
+    h: float,
+    area: float,
+    canvas_area: float,
+    enclosed_texts: list[str] | None = None,
+) -> str:
+    """Classify an SVG shape into 'background', 'non_scientific', or 'scientific'."""
+    eid = (elem.get("id") or "").lower()
+    if (area / max(canvas_area, 1.0) >= 0.80) or (
+        ("bg" in eid or "background" in eid or "canvas" in eid) and area / max(canvas_area, 1.0) >= 0.50
+    ):
+        return "background"
+
+    if (elem.get("data-scientific") or "").lower() == "false" or (elem.get("data-decorative") or "").lower() == "true":
+        return "non_scientific"
+
+    cur: ET.Element | None = elem
+    while cur is not None:
+        tag = local_tag(cur.tag)
+        if tag == "svg":
+            break
+        if cur.get("class") == "unified-asset" or cur.get("data-asset-id"):
+            return "non_scientific"
+        meta = elem_metadata_text(cur)
+        if meta and NON_SCI_TOKEN_RE.search(meta):
+            return "non_scientific"
+        cur = parent_map.get(cur)
+
+    if w < 14.0 or h < 14.0:
+        return "non_scientific"
+
+    # Small color swatch boxes without enclosed text (typically legend swatches or decorative dots)
+    if w <= 24.0 and h <= 24.0 and not (enclosed_texts or []):
+        return "non_scientific"
+
+    # Legend container heuristic: box whose enclosed text starts with "Legend" / "图例"
+    if enclosed_texts:
+        first_txt = enclosed_texts[0].strip().lower()
+        if re.match(r"^(legend|图例)\b", first_txt) or first_txt in ("legend", "legend:", "图例", "图例："):
+            return "non_scientific"
+
+    return "scientific"
+
+
 def infer_orientation(centers: list[tuple[float, float]]) -> str:
     if len(centers) <= 1:
         return "single"
@@ -108,7 +209,6 @@ def infer_orientation(centers: list[tuple[float, float]]) -> str:
     ys = [c[1] for c in centers]
     x_span = max(xs) - min(xs)
     y_span = max(ys) - min(ys)
-    # Detect distinct rows/cols for grid
     distinct_x = len({round(x / 40.0) for x in xs})
     distinct_y = len({round(y / 40.0) for y in ys})
     if distinct_x >= 2 and distinct_y >= 2 and min(x_span, y_span) > 0.35 * max(x_span, y_span, 1.0):
@@ -129,16 +229,21 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
 
     vx, vy, vw, vh = parse_viewbox(root)
     canvas_area = max(vw * vh, 1.0)
+    parent_map: dict[ET.Element, ET.Element] = {ch: p for p in root.iter() for ch in p}
 
     colors: set[str] = set()
     fonts: set[str] = set()
     font_sizes: set[float] = set()
     stroke_widths: set[float] = set()
+    node_stroke_widths: set[float] = set()
+    node_fills: set[str] = set()
+    node_corner_radii: set[float] = set()
     texts: list[dict[str, Any]] = []
-    nodes: list[dict[str, Any]] = []
+    raw_shapes: list[dict[str, Any]] = []
     connectors = 0
     symbols: list[str] = []
     uses: list[str] = []
+    embedded_rasters: list[dict[str, Any]] = []
 
     def walk(elem: ET.Element, ox: float, oy: float, in_defs: bool) -> None:
         nonlocal connectors
@@ -173,6 +278,18 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
                 href = elem.get("href") or elem.get(f"{{{XLINK_NS}}}href") or ""
                 if href:
                     uses.append(href)
+
+            elif tag == "image":
+                href = elem.get("href") or elem.get(f"{{{XLINK_NS}}}href") or ""
+                iw = parse_float(elem.get("width"), 0.0)
+                ih = parse_float(elem.get("height"), 0.0)
+                embedded_rasters.append(
+                    {
+                        "href_prefix": href[:48],
+                        "is_data_uri": href.strip().lower().startswith("data:image/"),
+                        "area_ratio": round((iw * ih) / canvas_area, 3),
+                    }
+                )
 
             elif tag == "text":
                 txt = extract_text_content(elem)
@@ -217,36 +334,64 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
                     x, y, w, h = cx - rx, cy - ry, 2 * rx, 2 * ry
                     area = 3.14159 * rx * ry
 
-                elem_id = (elem.get("id") or "").lower()
-                is_bg = (
-                    (area / canvas_area >= 0.80)
-                    or ("bg" in elem_id and area / canvas_area >= 0.5)
-                    or ("background" in elem_id)
+                raw_shapes.append(
+                    {
+                        "elem": elem,
+                        "tag": tag,
+                        "bbox": [round(x, 2), round(y, 2), round(w, 2), round(h, 2)],
+                        "area": area,
+                        "fill": fill,
+                        "stroke": stroke,
+                        "stroke_width": parse_float(sw, -1.0) if sw else None,
+                        "rx": parse_float(elem.get("rx"), 0.0) if tag == "rect" else None,
+                    }
                 )
-                is_tiny = w < 14 or h < 14
-                if not is_bg and not is_tiny:
-                    nodes.append(
-                        {
-                            "id": elem.get("id") or f"{tag}_{len(nodes) + 1}",
-                            "tag": tag,
-                            "bbox": [round(x, 2), round(y, 2), round(w, 2), round(h, 2)],
-                            "center": [round(x + w / 2.0, 2), round(y + h / 2.0, 2)],
-                            "fill": fill,
-                            "stroke": stroke,
-                            "rx": parse_float(elem.get("rx"), 0.0) if tag == "rect" else None,
-                            "labels": [],
-                        }
-                    )
 
             elif tag in ("line", "polyline", "path"):
-                connectors += 1
+                parent = parent_map.get(elem)
+                if parent is None or not (parent.get("class") == "unified-asset" or parent.get("data-asset-id")):
+                    connectors += 1
 
         for child in elem:
             walk(child, cx_off, cy_off, in_defs)
 
     walk(root, 0.0, 0.0, False)
 
-    # Associate texts with enclosing or nearest logical nodes
+    nodes: list[dict[str, Any]] = []
+    excluded_non_scientific = 0
+
+    for sh in raw_shapes:
+        x, y, w, h = sh["bbox"]
+        enclosed = [
+            t["text"]
+            for t in texts
+            if (x - 6) <= t["x"] <= (x + w + 6) and (y - 6) <= t["y"] <= (y + h + 12)
+        ]
+        role = classify_shape_role(sh["elem"], parent_map, w, h, sh["area"], canvas_area, enclosed)
+        if role == "background":
+            continue
+        if role == "non_scientific":
+            excluded_non_scientific += 1
+            continue
+        if sh["fill"]:
+            node_fills.add(sh["fill"])
+        if sh["stroke_width"] is not None and sh["stroke_width"] > 0:
+            node_stroke_widths.add(round(sh["stroke_width"], 3))
+        if sh["rx"] is not None:
+            node_corner_radii.add(round(sh["rx"], 2))
+        nodes.append(
+            {
+                "id": sh["elem"].get("id") or f"{sh['tag']}_{len(nodes) + 1}",
+                "tag": sh["tag"],
+                "bbox": sh["bbox"],
+                "center": [round(x + w / 2.0, 2), round(y + h / 2.0, 2)],
+                "fill": sh["fill"],
+                "stroke": sh["stroke"],
+                "rx": sh["rx"],
+                "labels": [],
+            }
+        )
+
     for t in texts:
         tx, ty = t["x"], t["y"]
         matched = False
@@ -261,6 +406,10 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
 
     centers = [(n["center"][0], n["center"][1]) for n in nodes]
     orientation = infer_orientation(centers)
+    has_full_canvas_raster = any(
+        r.get("area_ratio", 0.0) >= 0.50 or (r.get("is_data_uri") and r.get("area_ratio", 0.0) >= 0.25)
+        for r in embedded_rasters
+    )
 
     return {
         "path": str(svg_path),
@@ -268,16 +417,22 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
         "valid_xml": True,
         "viewBox": [round(vx, 2), round(vy, 2), round(vw, 2), round(vh, 2)],
         "node_count": len(nodes),
+        "excluded_non_scientific_count": excluded_non_scientific,
         "layout_orientation": orientation,
         "connector_count": connectors,
         "nodes": nodes,
         "texts": [t["text"] for t in texts],
         "colors_used": sorted(colors),
+        "node_fills_used": sorted(node_fills),
         "fonts_used": sorted(fonts),
         "font_sizes_used": sorted(font_sizes),
         "stroke_widths_used": sorted(stroke_widths),
+        "node_stroke_widths_used": sorted(node_stroke_widths),
+        "node_corner_radii_used": sorted(node_corner_radii),
         "symbols_defined": symbols,
         "uses_referenced": uses,
+        "embedded_raster_count": len(embedded_rasters),
+        "has_full_canvas_raster_image": has_full_canvas_raster,
     }
 
 
@@ -337,8 +492,95 @@ def load_env_resources(explicit: str | None, input_dir: Path) -> dict[str, Any] 
                 data = yaml.safe_load(raw)
             except Exception:
                 pass
-            return {"path": str(cand), "content": data}
+            return {"path": str(cand), "content": data, "raw_excerpt": raw[:2000]}
     return None
+
+
+def _dict_is_disabled(d: dict[str, Any]) -> bool:
+    if d.get("enabled") is False or d.get("available") is False:
+        return True
+    st = str(d.get("status") or "").strip().lower()
+    return st in ("disabled", "unavailable", "false", "none", "off")
+
+
+def detect_image_gen_capabilities(
+    env_res: dict[str, Any] | None,
+    has_svgs: bool,
+    has_rasters: bool,
+) -> dict[str, Any]:
+    tools_found: list[str] = []
+    if env_res:
+        content = env_res.get("content")
+
+        def walk_obj(obj: Any, path_prefix: str = "") -> None:
+            if isinstance(obj, dict):
+                if _dict_is_disabled(obj):
+                    return
+                for k, v in obj.items():
+                    k_low = str(k).lower()
+                    cur_path = f"{path_prefix}.{k}" if path_prefix else str(k)
+                    if isinstance(v, dict) and _dict_is_disabled(v):
+                        continue
+                    if any(kw in k_low for kw in IMAGE_GEN_KEYWORDS):
+                        if v not in (False, None, "", [], {}) and not (
+                            isinstance(v, str) and v.strip().lower() in ("false", "none", "disabled", "null", "off")
+                        ):
+                            tools_found.append(cur_path)
+                    walk_obj(v, cur_path)
+            elif isinstance(obj, list):
+                for idx, item in enumerate(obj):
+                    walk_obj(item, f"{path_prefix}[{idx}]")
+            elif isinstance(obj, str):
+                low = obj.lower()
+                if any(kw in low for kw in IMAGE_GEN_KEYWORDS):
+                    tools_found.append(obj.strip()[:80])
+
+        if isinstance(content, (dict, list)):
+            walk_obj(content)
+        else:
+            raw_lines = str(env_res.get("raw_excerpt") or content or "").splitlines()
+            for idx, line in enumerate(raw_lines):
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                low = stripped.lower()
+                if not any(kw in low for kw in IMAGE_GEN_KEYWORDS):
+                    continue
+                if any(tok in low for tok in ("false", "none", "disabled", "null")):
+                    continue
+                # Look ahead in indented child block for enabled: false / available: false
+                base_indent = len(line) - len(line.lstrip())
+                block_disabled = False
+                for nxt in raw_lines[idx + 1 :]:
+                    if not nxt.strip() or nxt.strip().startswith("#"):
+                        continue
+                    nxt_indent = len(nxt) - len(nxt.lstrip())
+                    if nxt_indent <= base_indent:
+                        break
+                    nlow = nxt.strip().lower()
+                    if re.search(r"\b(enabled|available)\s*:\s*(false|no|off|0)\b", nlow):
+                        block_disabled = True
+                        break
+                if not block_disabled:
+                    tools_found.append(stripped[:80])
+
+    dedup_tools = sorted(set(tools_found))
+    available = len(dedup_tools) > 0
+    if has_svgs and not has_rasters:
+        mode = "vector_svg"
+    elif has_rasters and not has_svgs:
+        mode = "raster_image_gen" if available else "raster_restricted_partial"
+    elif has_rasters and has_svgs:
+        mode = "hybrid_svg_and_raster" if available else "vector_svg_with_raster_limit"
+    else:
+        mode = "vector_svg"
+
+    return {
+        "env_resources_found": env_res is not None,
+        "image_gen_available": available,
+        "image_gen_tools": dedup_tools,
+        "recommended_mode": mode,
+    }
 
 
 def inspect_terms_csv(path: Path) -> dict[str, Any]:
@@ -374,13 +616,18 @@ def main() -> None:
     all_files = sorted([p for p in input_dir.rglob("*") if p.is_file()]) if input_dir.exists() else []
     style_files: list[Path] = []
     assets_map_files: list[Path] = []
+    prior_style_configs: list[Path] = []
+    prior_asset_mappings: list[Path] = []
     term_files: list[Path] = []
     all_svgs: list[Path] = []
     raster_files: list[Path] = []
     other_files: list[Path] = []
 
+    resolved_case = case_path.resolve() if case_path.exists() else None
+    resolved_task = task_path.resolve() if task_path.exists() else None
+
     for p in all_files:
-        if p.resolve() in {case_path.resolve() if case_path.exists() else None, task_path.resolve() if task_path.exists() else None}:
+        if p.resolve() in {resolved_case, resolved_task}:
             continue
         low = p.name.lower()
         suf = p.suffix.lower()
@@ -388,8 +635,12 @@ def main() -> None:
             all_svgs.append(p)
         elif suf in (".json", ".yaml", ".yml") and "style" in low:
             style_files.append(p)
+            if "style_config" in low or "prev" in low or "confirmed" in low:
+                prior_style_configs.append(p)
         elif suf in (".json", ".yaml", ".yml") and ("asset" in low or "icon" in low or "map" in low):
             assets_map_files.append(p)
+            if "asset_mapping" in low or "prev" in low or "confirmed" in low:
+                prior_asset_mappings.append(p)
         elif suf in (".csv", ".tsv") or ("term" in low or "glossary" in low):
             term_files.append(p)
         elif suf in (".png", ".jpg", ".jpeg", ".webp"):
@@ -397,7 +648,6 @@ def main() -> None:
         else:
             other_files.append(p)
 
-    # Identify asset SVGs vs series SVGs
     known_asset_names: set[str] = set()
     assets_map_payloads: dict[str, Any] = {}
     for am in assets_map_files:
@@ -409,16 +659,11 @@ def main() -> None:
     asset_svgs: list[Path] = []
     for s in all_svgs:
         parts_low = {part.lower() for part in s.parts}
-        if (
-            s.name.lower() in known_asset_names
-            or "assets" in parts_low
-            or "icons" in parts_low
-        ):
+        if s.name.lower() in known_asset_names or "assets" in parts_low or "icons" in parts_low:
             asset_svgs.append(s)
         else:
             series_svgs.append(s)
 
-    # Fallback: if no series SVGs matched because everything was in an assets folder, keep all
     if not series_svgs and asset_svgs:
         series_svgs = asset_svgs
         asset_svgs = []
@@ -428,6 +673,8 @@ def main() -> None:
 
     series_info = [inspect_svg(p) for p in series_svgs]
     asset_info = [inspect_svg(p) for p in asset_svgs]
+    env_res = load_env_resources(args.env_resources, input_dir)
+    img_caps = detect_image_gen_capabilities(env_res, bool(series_svgs), bool(raster_files))
 
     brief = {
         "case_id": case_data.get("case_id") if isinstance(case_data, dict) else None,
@@ -439,13 +686,16 @@ def main() -> None:
             if k not in ("output_contract",)
         },
         "task_md_excerpt": task_text[:3000],
-        "environment_resources": load_env_resources(args.env_resources, input_dir),
+        "environment_resources": env_res,
+        "image_gen_capabilities": img_caps,
         "tools_available": probe_tools(),
         "inputs": {
             "series_svgs": [str(p) for p in series_svgs],
             "asset_svgs": [str(p) for p in asset_svgs],
             "style_files": [str(p) for p in style_files],
             "assets_map_files": [str(p) for p in assets_map_files],
+            "prior_style_configs": [str(p) for p in prior_style_configs],
+            "prior_asset_mappings": [str(p) for p in prior_asset_mappings],
             "term_files": [str(p) for p in term_files],
             "raster_files": [str(p) for p in raster_files],
             "other_files": [str(p) for p in other_files],
@@ -462,16 +712,20 @@ def main() -> None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(brief, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Compact console summary to save agent context budget
     summary = {
         "case_id": brief["case_id"],
-        "output_contract_keys": sorted(brief["output_contract"].keys()) if isinstance(brief["output_contract"], dict) else brief["output_contract"],
+        "output_contract_keys": (
+            sorted(brief["output_contract"].keys())
+            if isinstance(brief["output_contract"], dict)
+            else brief["output_contract"]
+        ),
         "series_count": len(series_info),
         "series_overview": [
             {
                 "name": s.get("name"),
                 "viewBox": s.get("viewBox"),
                 "node_count": s.get("node_count"),
+                "excluded_non_scientific": s.get("excluded_non_scientific_count", 0),
                 "orientation": s.get("layout_orientation"),
                 "fonts": s.get("fonts_used"),
                 "colors": s.get("colors_used"),
@@ -483,7 +737,7 @@ def main() -> None:
         "assets_map_files": [p.name for p in assets_map_files],
         "term_files": [p.name for p in term_files],
         "raster_files": [p.name for p in raster_files],
-        "has_env_resources": brief["environment_resources"] is not None,
+        "image_gen_capabilities": img_caps,
         "brief_written": args.out,
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))

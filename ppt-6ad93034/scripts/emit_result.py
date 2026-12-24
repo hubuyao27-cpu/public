@@ -6,8 +6,11 @@ Verifies every declared output artifact actually exists on disk.
 
 from __future__ import annotations
 
-import argparse
 import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +65,7 @@ def build_change_log_md(diff_log: dict[str, Any]) -> str:
         f"- **Starting deck used**: `{diff_log.get('starting_deck_used')}`",
         f"- **Pre-edit rollback snapshot**: `{diff_log.get('snapshot_before_edit')}`",
         f"- **Master preserved**: `{diff_log.get('master_preserved')}`",
+        f"- **Migrated native charts**: `{len(diff_log.get('migrated_charts') or [])}`",
         f"- **Output PPTX**: `{diff_log.get('output_pptx')}` (sha256: `{diff_log.get('output_sha256')}`)",
         "",
         "## Per-Slide Actions & Diff",
@@ -72,9 +76,11 @@ def build_change_log_md(diff_log: dict[str, Any]) -> str:
         out_n = entry.get("output_slide_number")
         before_t = (entry.get("before") or {}).get("title") or "-"
         after_t = (entry.get("after") or {}).get("title") or "-"
+        mch = entry.get("migrated_charts") or []
+        mch_tag = f" | migrated_charts={[c.get('dest_chart_part') for c in mch]}" if mch else ""
         lines.append(
             f"- **`{entry.get('slide_id')}` [{act}]** (src={src} -> out={out_n}): "
-            f"before=\"{before_t}\" | after=\"{after_t}\" | reason: {entry.get('reason') or '-'}"
+            f"before=\"{before_t}\" | after=\"{after_t}\"{mch_tag} | reason: {entry.get('reason') or '-'}"
         )
     return "\n".join(lines) + "\n"
 
@@ -152,6 +158,14 @@ def main() -> int:
             tref = sl["table"].get("source_ref") or sl["table"].get("caption") or "native_table"
             tbl_refs.append(str(tref))
 
+        chart_refs: list[str] = []
+        for mc in d_rec.get("migrated_charts") or []:
+            if mc.get("dest_chart_part"):
+                chart_refs.append(str(mc["dest_chart_part"]))
+        if not chart_refs:
+            for cp in (d_rec.get("after") or {}).get("chart_parts") or []:
+                chart_refs.append(str(cp))
+
         content_map.append(
             {
                 "slide_number": d_rec.get("output_slide_number") or idx,
@@ -164,6 +178,7 @@ def main() -> int:
                 "duration_seconds": sl.get("duration_seconds"),
                 "figure_refs": fig_refs,
                 "table_refs": tbl_refs,
+                "chart_refs": chart_refs,
                 "speaker_notes_present": bool(sl.get("speaker_notes") or (d_rec.get("after") or {}).get("speaker_notes_preview")),
                 "speaker_notes": sl.get("speaker_notes") or (d_rec.get("after") or {}).get("speaker_notes_preview") or "",
                 "evidence_refs": sl.get("evidence_refs") or [],
@@ -202,6 +217,17 @@ def main() -> int:
             }
         )
     ooxml = audit.get("ooxml_audit") or {}
+    for iss in ooxml.get("issues") or []:
+        if iss.get("type") in ("UNMIGRATED_NATIVE_CHART", "CORRUPT_CHART_WORKBOOK"):
+            exceptions.append(
+                {
+                    "category": str(iss["type"]).lower(),
+                    "severity": "warning",
+                    "slide_id": f"S{int(iss.get('slide_number') or 0):02d}",
+                    "message": str(iss.get("message") or ""),
+                    "mitigation": str(iss.get("suggestion") or ""),
+                }
+            )
     for mf in ooxml.get("missing_system_fonts") or []:
         exceptions.append(
             {
@@ -274,7 +300,9 @@ def main() -> int:
             "target_slide_count": ooxml.get("target_slide_count"),
             "actual_slide_count": ooxml.get("slide_count"),
             "template_inheritance": bool(diff_log.get("master_preserved", True) and ooxml.get("template_dimensions_match", True)),
+            "zip_xml_integrity": bool((ooxml.get("zip_xml_integrity") or {}).get("ok", True)),
             "non_destructive_edit": ooxml.get("non_destructive_edit_ok"),
+            "native_charts": ooxml.get("native_charts_audit") or {},
             "geometry_audit": ooxml.get("counters") or {},
             "font_audit": {
                 "used_fonts": ooxml.get("used_fonts") or [],

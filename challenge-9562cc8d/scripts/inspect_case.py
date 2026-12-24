@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import sys
+sys.dont_write_bytecode = True
+
 import argparse
 import csv
 import importlib.util
@@ -11,7 +14,6 @@ import math
 import os
 import re
 import sqlite3
-import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -379,9 +381,11 @@ def parse_case_files(case_path: Optional[Path], task_path: Optional[Path]) -> Di
         "task_keywords": [],
         "task_excerpt": "",
     }
+    case_obj_cache: Dict[str, Any] = {}
     if case_path and case_path.exists():
         try:
             case_obj = json.loads(case_path.read_text(encoding="utf-8", errors="replace"))
+            case_obj_cache = case_obj if isinstance(case_obj, dict) else {}
             info["case_id"] = case_obj.get("case_id") or case_obj.get("id")
             oc = case_obj.get("output_contract")
             info["output_contract_raw"] = oc
@@ -396,6 +400,20 @@ def parse_case_files(case_path: Optional[Path], task_path: Optional[Path]) -> Di
                     info["output_contract_keys"] = [str(k) for k in oc.keys()]
             elif isinstance(oc, list):
                 info["output_contract_keys"] = [str(k) for k in oc]
+            # Capture explicit data/unit/domain contract hints if declared in case.json
+            dc: Dict[str, Any] = {}
+            for src in (
+                case_obj_cache,
+                case_obj_cache.get("data_contract") if isinstance(case_obj_cache.get("data_contract"), dict) else {},
+                case_obj_cache.get("cleaning_contract") if isinstance(case_obj_cache.get("cleaning_contract"), dict) else {},
+                case_obj_cache.get("constraints") if isinstance(case_obj_cache.get("constraints"), dict) else {},
+            ):
+                for ck in ("unit_col", "canonical_unit", "allowed_units", "allow_negative", "duplicate_policy",
+                           "numerator_col", "denominator_col", "rate_scale", "pooled_mode", "target_width_mm", "target_height_mm"):
+                    if ck in src and src[ck] is not None:
+                        dc[ck] = src[ck]
+            if dc:
+                info["data_contract"] = dc
         except Exception as exc:
             info["case_parse_error"] = str(exc)
 
@@ -405,13 +423,14 @@ def parse_case_files(case_path: Optional[Path], task_path: Optional[Path]) -> Di
         if has_cjk(text):
             info["task_language"] = "zh"
         kw_map = {
+            "stratified_rate": r"(stratif|prevalence|incidence|proportion|rate\b|numerator|denominator|wilson|pooled|分层|阳性率|发生率|分母|加权汇总|事件数)",
             "comparison": r"(compar|group|difference|anova|t-test|mann-whitney|kruskal|组间|差异|对比|分组)",
             "relationship": r"(correlat|regress|scatter|predict|relationship|相关|回归|散点)",
             "distribution": r"(distribut|histogram|density|skew|outlier|分布|偏态|异常)",
             "trend": r"(time series|trend|over time|longitudinal|epoch|时间序列|趋势|变化)",
             "multivariate": r"(multivariate|heatmap|pca|cluster|multi-panel|多变量|热图|多面板)",
-            "publication": r"(nature|science|acs|ieee|journal|300\s*dpi|single[- ]column|double[- ]column|期刊|发表|单栏|双栏)",
-            "colorblind": r"(colorblind|grayscale|greyscale|色盲|灰度)",
+            "publication": r"(nature|science|acs|ieee|journal|300\s*dpi|single[- ]column|double[- ]column|85\s*[x×]\s*60|期刊|发表|单栏|双栏)",
+            "colorblind": r"(colorblind|grayscale|greyscale|monochrome|色盲|灰度|黑白)",
         }
         info["task_keywords"] = [k for k, pat in kw_map.items() if re.search(pat, text, re.I)]
     return info
