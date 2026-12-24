@@ -1,32 +1,20 @@
 # `sci-multistep-data-analysis` (`agent-6aefb2fd`)
 
-Lean, zero-DSL 3-script Skill for multistep scientific data analysis (case/SQLite profiling, importable `analysis_kit` library for reversible cleaning, assumption-checked stats, sensitivity analysis & 300-DPI visual QA, and non-blocking report/contract reconciliation).
+Ultralight, zero-wrapper Skill (≤ 35 KB) for multistep scientific data analysis. Two transparent utilities (`inspect_case.py`, `audit_output.py`) pair with a concise expert checklist so the Agent writes standalone Python using `pandas`, `numpy`, `scipy`, `statsmodels`, `matplotlib`, and `sqlite3`.
 
-## Package Structure
+## Files
+- `SKILL.md` — 3-step workflow & expert redlines (55–65 lines)
+- `scripts/inspect_case.py` — Read-only contract, tabular, SQLite (`typeof()`), env & CJK font profiler
+- `scripts/audit_output.py` — Advisory (`exit 0`) contract, numeric back-fill, PNG & SHA-256 auditor
+- `examples/minimal_example.md` — Labeled synthetic example
+- `SUBMISSION.md` / `GITHUB_URL.txt` — Summary & public link
 
-- `SKILL.md` — Concise 3-step Agent workflow (≤ 75 lines)
-- `SUBMISSION.md` — Motivation, lean architecture & verified test summary
-- `GITHUB_URL.txt` — Public repository link
-- `resources/statistical_routing_matrix.json` — Assumption checks, routing & effect sizes
-- `examples/minimal_example.md` — Labeled synthetic illustrative walkthrough
-- `scripts/inspect_case.py` — Step 1: Contract, tabular & read-only SQLite profiler (`.json` + `.md`)
-- `scripts/analysis_kit.py` — Step 2: Cleaning, read-only SQL, stats, sensitivity & 300-DPI plot library
-- `scripts/audit_output.py` — Step 3: Non-blocking (`exit 0`) contract, numeric back-fill & PNG auditor
-
-## Dependencies & Quick Start
-
-Requires Python 3.10+ (`numpy`, `pandas`, `scipy`, `matplotlib`; optional `openpyxl`). Offline-ready; zero network/API keys.
-
+## Quick Start
 ```bash
 SKILL_DIR="/skills/weekly-skill"
 mkdir -p /app/work /app/output/figures
-python3 -B "$SKILL_DIR/scripts/inspect_case.py" --case /input/case.json --task /input/task.md --input-dir /input --out /app/work/case_brief.json
+python3 -B "$SKILL_DIR/scripts/inspect_case.py" --input-dir /input --out /app/work/case_brief.json
 python3 -B /app/output/run_analysis.py
-python3 -B "$SKILL_DIR/scripts/audit_output.py" --case-brief /app/work/case_brief.json --output-dir /app/output --work-dir /app/work --out /app/work/output_audit.json
+python3 -B "$SKILL_DIR/scripts/audit_output.py" --case /input/case.json --output-dir /app/output --facts /app/work/facts.json --case-brief /app/work/case_brief.json --out /app/work/audit_report.json
 ```
-
-## Safety Guarantees
-
-- **Read-only inputs**: Raw files are never mutated; SQLite enforces `?mode=ro` + `PRAGMA query_only=ON` and single `SELECT`/`WITH` queries only.
-- **No silent distortion**: Sentinels (`-999`, `NA`) and `<LOD`/`ND` are separated from true `0`; `group_cols`/`id_cols` preserve literal `"None"`/`"NA"`/`"ND"`; mixed units raise `MIXED_UNITS_DETECTED`.
-- **Strict RFC 8259 JSON & hygiene**: All scripts set `sys.dont_write_bytecode = True`, reject/sanitize `NaN`/`Infinity`, and `audit_output.py` always exits `0`.
+Python 3.10+ (`numpy`, `pandas`, `scipy`, `statsmodels`, `matplotlib`; optional `openpyxl`, `Pillow`). Offline, text-only, `sys.dont_write_bytecode = True`.

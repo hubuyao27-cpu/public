@@ -1,264 +1,184 @@
 #!/usr/bin/env python3
-"""Non-blocking advisory auditor for Harbor scientific data analysis deliverables.
-Checks result.json (strict RFC 8259, case_id, dynamic output_contract, honesty, placeholders),
-reconciles report.md numbers against /app/work/analysis_facts.json, and checks PNG figures.
-ALWAYS exits 0 (Advisory mode).
-"""
-from __future__ import annotations
-
-import argparse, json, math, re, sys
+"""Advisory non-blocking auditor (ALWAYS exits 0)."""
+import argparse, json, math, re, struct, sys
 from pathlib import Path
-from typing import Any
-
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from inspect_case import parse_contract_requirements, sanitize_json
+from inspect_case import clean_json, parse_contract, read_txt, sha256
 
-PH_PATS = [r"\bTODO\b", r"\bTBD\b", r"\bFIXME\b", r"lorem ipsum", r"\[insert\s+.*?\]", r"<fill\s+in.*?>", r"(?<![\\_^])\{\{\s*[A-Za-z_][A-Za-z0-9_.\- ]*\s*\}\}", r"\bPLACEHOLDER_[A-Z0-9_]+\b"]
-EXACT_PH = {"placeholder", "todo", "tbd", "fixme", "...", "n/a_placeholder"}
-UNICODE_MINUS = str.maketrans({"\u2212": "-", "\u2013": "-", "\u2014": "-", "\uff0d": "-"})
-NUM_RE = re.compile(r"(?<![A-Za-z0-9_])([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?)(\\%|%)?(?![0-9_])")
-PURE_PATH_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|/)?[^\s\"'<>|?*]+\.(?:md|csv|tsv|json|jsonl|ndjson|png|jpg|jpeg|pdf|svg|txt|py|sql|html|xlsx)$", re.I)
-SKIP_KEYS = {"sources", "provenance", "data_sources", "evidence", "input_files", "source_path", "db_path"}
+PHP = (r"\bTODO\b", r"\bTBD\b", r"\bFIXME\b", r"lorem ipsum", r"\[insert\s+.*?\]", r"<fill\s+in.*?>", r"(?<![\\_^])\{\{\s*[A-Za-z_][\w.\- ]*\s*\}\}", r"\bPLACEHOLDER_[A-Z0-9_]+\b")
+EXPH = {"placeholder", "todo", "tbd", "fixme", "...", "n/a_placeholder"}
+AEL = {"uncertainty", "limitations", "anomalies", "exceptions", "change_records"}
+SKREF = {"sources", "provenance", "data_sources", "evidence", "input_files", "source_path", "db_path"}
+SKFK = {"seed", "dpi", "version", "year", "port", "http_status", "exit_code", "timestamp", "mtime", "size_bytes", "size"}
+UM = str.maketrans("\u2212\u2013\u2014\uff0d", "----")
+NUMR = re.compile(r"(?<![A-Za-z0-9_])([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?)(\\%|%)?(?![0-9_])")
+PATHR = re.compile(r"^(?:[A-Za-z]:[/\\]|/)?[^\s\"'<>|?*]+\.(?:md|csv|tsv|json[l]?|ndjson|png|jpe?g|pdf|svg|txt|py|sql|html|xlsx)$", re.I)
 
-def strict_json_loads(txt: str) -> Any:
-    def _rej(t: str) -> Any:
-        raise ValueError(f"Non-standard JSON constant disallowed: {t}")
-    return json.loads(txt, parse_constant=_rej)
+def loads_strict(tx): return json.loads(tx, parse_constant=lambda t: (_ for _ in ()).throw(ValueError(f"Non-RFC8259:{t}")))
+def is_fin(v): return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
-def resolve_file(spec: str, odir: Path, wdir: Path | None = None) -> Path:
-    n = spec.replace("\\", "/").strip()
-    if n.startswith("/app/output/"): return odir / n[12:]
-    if n.startswith("/app/work/") and wdir is not None: return wdir / n[10:]
-    if n.startswith("output/"):
-        c = odir / n[7:]
-        if c.exists() or not (odir / n).exists(): return c
-    p = Path(spec)
-    return (p if p.exists() else odir / Path(n).name) if (p.is_absolute() or n.startswith("/")) else (odir / n)
+def resf(s, od, wd):
+  n = s.replace("\\", "/").strip()
+  if n.startswith("/app/output/"): return od / n[12:]
+  if n.startswith("/app/work/"): return wd / n[10:]
+  if n.startswith("output/") and ((od / n[7:]).exists() or not (od / n).exists()): return od / n[7:]
+  p = Path(s); return (p if p.exists() else od / Path(n).name) if p.is_absolute() or n.startswith("/") else od / n
 
-def find_broken_refs(obj: Any, odir: Path, wdir: Path, out: list[str], pk: str = "") -> None:
-    if pk in SKIP_KEYS: return
-    if isinstance(obj, dict):
-        for k, v in obj.items(): find_broken_refs(v, odir, wdir, out, str(k))
-    elif isinstance(obj, list):
-        for it in obj: find_broken_refs(it, odir, wdir, out, pk)
-    elif isinstance(obj, str):
-        st = obj.strip()
-        if PURE_PATH_RE.match(st) and not st.startswith(("http://", "https://", "/input/", "/app/work/")):
-            if not resolve_file(st, odir, wdir).exists(): out.append(st)
+def get_dot(o, path):
+  for k in path.split("."):
+    if isinstance(o, dict) and k in o: o = o[k]
+    else: return 0, None
+  return 1, o
 
-def scan_ph(text: str) -> list[str]:
-    hits = []
-    for pat in PH_PATS:
-        for m in re.finditer(pat, text, flags=re.I):
-            hits.append(m.group(0))
-            if len(hits) >= 10: return hits
-    return hits
+def bad_refs(o, od, wd, out, pk=""):
+  if pk in SKREF: return
+  if isinstance(o, dict): [bad_refs(v, od, wd, out, str(k)) for k, v in o.items()]
+  elif isinstance(o, list): [bad_refs(x, od, wd, out, pk) for x in o]
+  elif isinstance(o, str) and PATHR.match(st := o.strip()) and not st.startswith(("http://", "https://", "/input/", "/app/work/")) and not resf(st, od, wd).exists(): out.append(st)
 
-def scan_exact_ph(obj: Any, path: str = "") -> list[str]:
-    hits = []
-    if isinstance(obj, dict):
-        for k, v in obj.items(): hits.extend(scan_exact_ph(v, f"{path}.{k}" if path else str(k)))
-    elif isinstance(obj, list):
-        for i, v in enumerate(obj): hits.extend(scan_exact_ph(v, f"{path}[{i}]"))
-    elif isinstance(obj, str) and obj.strip().lower() in EXACT_PH:
-        hits.append(f"{path}='{obj.strip()}'")
-    return hits[:10]
+def find_ph(tx): return [m[0] for p in PHP for m in re.finditer(p, tx, re.I)][:8]
+def find_ex_ph(o, pfx=""):
+  if isinstance(o, dict): return [h for k, v in o.items() for h in find_ex_ph(v, f"{pfx}.{k}" if pfx else str(k))][:8]
+  if isinstance(o, list): return [h for i, v in enumerate(o) for h in find_ex_ph(v, f"{pfx}[{i}]")][:8]
+  return [f"{pfx}='{o.strip()}'"] if isinstance(o, str) and o.strip().lower() in EXPH else []
 
-def collect_nums(text: str) -> list[float]:
-    nums = []
-    for m in NUM_RE.finditer(text.translate(UNICODE_MINUS)):
-        try:
-            v = float(m.group(1).replace(",", ""))
-            if math.isfinite(v):
-                nums.append(v)
-                if m.group(2): nums.append(v / 100.0)
-        except ValueError: pass
-    return nums
-
-def num_matches(t: float, cands: list[float], unit: str = "") -> bool:
-    for c in cands:
-        if t == 0.0:
-            if abs(c) < 1e-6 or (unit == "p" and 0.0 < c <= 0.001): return True
-        elif unit == "p":
-            if abs(t) < 0.001 and 0.0 < c <= 0.001: return True
-            tol = max(abs(t) * 0.05, 1e-4) if abs(t) < 0.05 else max(abs(t) * 0.015, 0.005)
-            if abs(c - t) <= tol: return True
-        elif abs(t) < 0.05:
-            if abs(c - t) <= max(abs(t) * 0.02, 5e-4): return True
-        elif abs(c - t) <= max(abs(t) * 0.015, 0.005):
-            return True
-    return False
-
-def near_drift(t: float, cands: list[float]) -> float | None:
-    if abs(t) < 0.05 or not cands: return None
-    best, brel = None, 0.10
-    for c in cands:
-        if t * c > 0:
-            rel = abs(c - t) / abs(t)
-            if 0.015 < rel <= brel: brel, best = rel, c
-    return best
-
-def quick_png_check(p: Path) -> list[str]:
+def get_nums(tx):
+  ns = []
+  for m in NUMR.finditer(tx.translate(UM)):
     try:
-        import matplotlib.image as mpimg  # type: ignore
-        import numpy as np  # type: ignore
-        img = mpimg.imread(str(p))
-        rgb = img[:, :, :3]
-        if rgb.max() > 1.0: rgb = rgb / 255.0
-        nw = np.any(rgb < 0.96, axis=2)
-        h, w = img.shape[0], img.shape[1]
-        bw = max(2, min(4, h // 200))
-        bm = np.zeros((h, w), dtype=bool)
-        bm[:bw, :] = bm[-bw:, :] = bm[:, :bw] = bm[:, -bw:] = True
-        ws = []
-        if float(np.mean(nw)) < 0.008: ws.append("Nearly blank PNG.")
-        if float(np.mean(nw[bm])) > 0.05: ws.append("High outer-border ink; possible label clipping.")
-        return ws
-    except Exception:
-        return []
+      v = float(m[1].replace(",", ""))
+      if math.isfinite(v): ns.append(v); m[2] and ns.append(v / 100)
+    except ValueError: pass
+  return ns
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Advisory non-blocking audit of /app/output deliverables.")
-    ap.add_argument("--case-brief", default="/app/work/case_brief.json")
-    ap.add_argument("--case", default=None)
-    ap.add_argument("--facts", default=None)
-    ap.add_argument("--output-dir", default="/app/output")
-    ap.add_argument("--work-dir", default="/app/work")
-    ap.add_argument("--out", default="/app/work/output_audit.json")
-    args = ap.parse_args()
+def flat_facts(o, pfx="", out=None):
+  out = {} if out is None else out
+  if isinstance(o, dict):
+    if is_fin(o.get("value")): out[pfx or "value"] = (float(o["value"]), str(o.get("unit", ""))); return out
+    for k, v in o.items():
+      kl, sub = str(k).lower(), f"{pfx}.{k}" if pfx else str(k)
+      if kl in SKFK or kl.endswith(("_sha256", "warnings")): continue
+      if is_fin(v): out[sub] = (float(v), "p" if re.search(r"(?:^|[._])(?:p_?val(?:ue)?|p_?adj|fdr|q_?val(?:ue)?)(?:$|[._])", kl) else "")
+      elif isinstance(v, (dict, list)): flat_facts(v, sub, out)
+  elif isinstance(o, list): [flat_facts(x, f"{pfx}[{i}]", out) for i, x in enumerate(o) if isinstance(x, dict)]
+  return out
 
-    bp, odir, wdir, apath = Path(args.case_brief), Path(args.output_dir), Path(args.work_dir), Path(args.out)
-    apath.parent.mkdir(parents=True, exist_ok=True)
-    advs: list[dict[str, str]] = []
-    checks: dict[str, Any] = {}
-    adv = lambda sev, area, msg: advs.append({"severity": sev, "area": area, "message": msg})
+def num_ok(t, cs, u=""):
+  for c in cs:
+    if (t == 0 and (abs(c) < 1e-6 or (u == "p" and 0 < c <= .001))) or (u == "p" and abs(t) < .001 and 0 < c <= .001): return True
+    tol = max(abs(t) * .05, 1e-4) if u == "p" and abs(t) < .05 else max(abs(t) * .02, 5e-4) if abs(t) < .05 else max(abs(t) * .015, .005)
+    if abs(c - t) <= tol: return True
+  return False
 
-    exp_cid, req_f, req_fl = None, [], []
+def check_png(p):
+  m, iss = {"file": p.name}, []
+  if not p.stat().st_size: return m, [("high", "0-byte PNG")]
+  raw = p.read_bytes()
+  if raw[:8] != b"\x89PNG\r\n\x1a\n": return m, [("high", "Bad PNG header")]
+  dpi = None
+  try:
+    import numpy as np
+    try:
+      from PIL import Image
+      with Image.open(p) as im:
+        im.load(); d = im.info.get("dpi"); dpi = float(min(d[:2])) if d else None
+        ra = im.convert("RGBA"); rgb = np.asarray(Image.alpha_composite(Image.new("RGBA", ra.size, (255,) * 4), ra).convert("RGB"), float) / 255
+    except ImportError:
+      import matplotlib.image as mpimg; off = 8
+      while off + 12 <= len(raw):
+        ln, ct = struct.unpack(">I4s", raw[off:off + 8])
+        if ct == b"pHYs" and ln == 9: px, py, u = struct.unpack(">IIB", raw[off + 8:off + 17]); dpi = min(px, py) * .0254 if u == 1 else None; break
+        if ct == b"IEND": break
+        off += 12 + ln
+      a = mpimg.imread(str(p)); rgb = a[:, :, :3].astype(float) / (255 if a[:, :, :3].max() > 1 else 1)
+      if a.shape[2] == 4: al = a[:, :, 3:4].astype(float) / (255 if a[:, :, 3:4].max() > 1 else 1); rgb = rgb * al + 1 - al
+    h, w = rgb.shape[:2]; m.update(w=int(w), h=int(h), dpi=round(dpi, 1) if dpi else None)
+    if not dpi or dpi < 295: iss.append(("medium", f"DPI={m['dpi']}(<300)"))
+    bg = np.median(np.vstack([rgb[0], rgb[-1]]), 0); ink = np.max(np.abs(rgb - bg), 2) > .04; ir = float(ink.mean()); m["ink"] = round(ir, 4)
+    if ir < .008: iss.append(("medium", f"Blank(ink={ir:.4f})"))
+    bm = np.zeros((h, w), bool); bm[:2] = bm[-2:] = bm[:, :2] = bm[:, -2:] = True; bi = float(ink[bm].mean()); m["border_2px"] = round(bi, 4)
+    if bi > .03: iss.append(("medium", f"2px border ink={bi:.3f}"))
+  except Exception as e: iss.append(("high", f"Unreadable:{e}"))
+  return m, iss
+
+def main():
+  ap = argparse.ArgumentParser()
+  for fl in ("--case", "--case-brief", "--facts"): ap.add_argument(fl)
+  ap.add_argument("--output-dir", default="/app/output"); ap.add_argument("--work-dir", default="/app/work")
+  ap.add_argument("--out", default="/app/work/audit_report.json"); a = ap.parse_args()
+  od, wd, outp = Path(a.output_dir), Path(a.work_dir), Path(a.out); outp.parent.mkdir(parents=True, exist_ok=True)
+  advs, chk = [], {}; adv = lambda s, ar, ms: advs.append({"severity": s, "area": ar, "message": ms})
+  try:
+    bp, bobj, cid, rf, rfl = (Path(a.case_brief) if a.case_brief else wd / "case_brief.json"), {}, None, [], []
+    if a.case and Path(a.case).exists():
+      try:
+        co = json.loads(read_txt(Path(a.case))[1])
+        if isinstance(co, dict): cid = co.get("case_id") or co.get("id"); rc = co.get("output_contract"); rf, rfl = parse_contract(co.get("expected_output") if rc is None else rc)
+      except Exception as e: adv("warn", "case", str(e))
     if bp.exists():
-        try:
-            b = json.loads(bp.read_text(encoding="utf-8-sig"))
-            if isinstance(b, dict) and isinstance(b.get("contract"), dict):
-                exp_cid = b["contract"].get("case_id")
-                req_f, req_fl = parse_contract_requirements(b["contract"].get("output_contract"))
-            else: adv("warn", "case_brief", "case_brief.json missing valid contract object.")
-        except Exception as exc: adv("warn", "case_brief", f"Could not read case_brief.json: {exc}")
-    elif args.case and Path(args.case).exists():
-        try:
-            co = json.loads(Path(args.case).read_text(encoding="utf-8-sig"))
-            if isinstance(co, dict):
-                exp_cid = co.get("case_id") or co.get("id")
-                rc = co.get("output_contract")
-                req_f, req_fl = parse_contract_requirements(rc if rc is not None else co.get("expected_output"))
-        except Exception as exc: adv("warn", "case_json", f"Could not read --case: {exc}")
-
-    rpath, res = odir / "result.json", {}
-    if not rpath.exists():
-        checks["result_json_exists"] = False; adv("high", "result_json", "Missing /app/output/result.json.")
+      try:
+        b = json.loads(read_txt(bp)[1])
+        if isinstance(b, dict):
+          bobj = b
+          if not rf and not rfl and isinstance(b.get("contract"), dict): cid = cid or b["contract"].get("case_id"); rf, rfl = parse_contract(b["contract"].get("output_contract"))
+      except Exception as e: adv("warn", "brief", str(e))
+    rp, res = od / "result.json", {}
+    if not rp.exists(): chk["result_ok"] = 0; adv("high", "result_json", "Missing result.json")
     else:
-        checks["result_json_exists"] = True
-        try:
-            parsed = strict_json_loads(rpath.read_text(encoding="utf-8-sig"))
-            if not isinstance(parsed, dict):
-                checks["result_json_valid"] = False; adv("high", "result_json", f"result.json must be object, got {type(parsed).__name__}.")
-            else:
-                res, checks["result_json_valid"] = parsed, True
-        except Exception as exc:
-            checks["result_json_valid"] = False; adv("high", "result_json", f"Invalid/non-standard JSON in result.json: {exc}")
+      try: p = loads_strict(read_txt(rp)[1]); res, chk["result_ok"] = (p, 1) if isinstance(p, dict) else ({}, 0); (not chk["result_ok"]) and adv("high", "result_json", "Root not object")
+      except Exception as e: chk["result_ok"] = 0; adv("high", "result_json", f"Invalid JSON:{e}")
+    if chk.get("result_ok"):
+      gc = res.get("case_id")
+      if (cid and cid != "unknown" and gc != cid) or gc in (None, ""): adv("high", "contract", f"case_id exp '{cid}' got '{gc}'")
+      miss = [fp for fp in rf if not (ok := get_dot(res, fp))[0] or ok[1] is None or ok[1] in ("", {}) or (ok[1] == [] and fp.split(".")[-1] not in AEL)]
+      chk.update(req_fields=rf, miss_fields=miss); miss and adv("high", "contract", f"Missing fields:{miss}")
+      for mk, al, ae in (("status", ("status",), 0), ("sources", ("sources", "provenance", "data_sources", "evidence"), 0), ("uncertainty", ("uncertainty", "limitations", "anomalies", "exceptions"), 1), ("change_records", ("change_records", "cleaning_rules", "cleaning_audit", "reproducibility"), 1)):
+        if not any(k in res and res[k] not in (None, "") and (ae or res[k] not in ([], {})) for k in al): adv("medium", "honesty", f"Missing '{mk}'")
+      if (ph := find_ph(json.dumps(res, ensure_ascii=False)) + find_ex_ph(res)): adv("high", "placeholder", f"result.json:{ph[:5]}")
+      br = []; bad_refs(res, od, wd, br); chk["broken_refs"] = br = list(dict.fromkeys(br)); br and adv("medium", "artifacts", f"Missing refs:{br[:5]}")
+    mfl = [f for f in rfl if not (tp := resf(f, od, wd)).exists() or not tp.stat().st_size]; chk.update(req_files=rfl, miss_files=mfl); mfl and adv("high", "contract", f"Missing/empty files:{mfl}")
+    rtxts = []
+    for p in (sorted(od.rglob("*.md")) if od.exists() else []):
+      tx = read_txt(p)[1]; rtxts.append(tx); (ph := find_ph(tx)) and adv("high", "placeholder", f"{p.name}:{ph[:5]}")
+    rn, cn = get_nums("\n".join(rtxts)), get_nums("\n".join(rtxts) + "\n" + json.dumps(res, ensure_ascii=False))
+    fc = [Path(a.facts)] if a.facts else ([wd / n for n in ("facts.json", "analysis_facts.json") if (wd / n).exists()] if wd.exists() else [])
+    facts = {}
+    for fp in fc:
+      if not fp.exists(): adv("warn", "facts", f"Missing {fp}"); continue
+      try: fo = loads_strict(read_txt(fp)[1]); flat_facts(fo["facts"] if isinstance(fo, dict) and isinstance(fo.get("facts"), dict) else fo, "", facts)
+      except Exception as e: adv("warn", "facts", f"{fp.name}:{e}")
+    mr, ur, ma, dr = [], [], [], []
+    for fk, (fv, u) in facts.items():
+      num_ok(fv, cn, u) and ma.append(fk)
+      if rtxts:
+        if num_ok(fv, rn, u): mr.append(fk)
+        else:
+          ur.append(f"{fk}={fv}"); cand = [(abs(c - fv) / abs(fv), c) for c in rn if abs(fv) >= .05 and fv * c > 0 and .015 < abs(c - fv) / abs(fv) <= .10]
+          cand and dr.append(f"{fk}:{fv}~{min(cand)[1]}")
+    nf = len(facts); rr = len(mr) / nf if rtxts and nf else None
+    chk["backfill"] = {"n": nf, "comb": len(ma), "rep": len(mr) if rtxts else None, "rep_ratio": round(rr, 4) if rr is not None else None, "unmatched": ur[:12], "drift": dr[:6]}
+    if rtxts and nf and rr < .8: adv("medium", "backfill", f"report backfill {len(mr)}/{nf}({rr:.0%}):{ur[:4]}")
+    dr and adv("medium", "drift", f"Drift:{dr[:4]}")
+    if (ef := [str(p.relative_to(od)).replace("\\", "/") for p in sorted(od.rglob("*")) if p.is_file() and not p.stat().st_size] if od.exists() else []): adv("high", "artifacts", f"0-byte:{ef}")
+    pngs = []
+    for p in (sorted(od.rglob("*.png")) if od.exists() else []):
+      pm, pi = check_png(p); pm["issues"] = [m for _, m in pi]; pngs.append(pm); [adv(s, "visual", f"{p.name}:{ms}") for s, ms in pi]
+    chk["pngs"] = pngs; sm, sc = [], 0
+    for r in bobj.get("input_files") or []:
+      sp, old = r.get("path"), r.get("sha256")
+      if not sp or not old: continue
+      p = Path(sp)
+      if not p.exists(): adv("warn", "immutability", f"Missing {r.get('rel', sp)}"); continue
+      sc += 1
+      if sha256(p) != old: sm.append(r.get("rel", sp)); adv("high", "immutability", f"SHA changed:{r.get('rel', sp)}")
+    chk["immutability"] = {"checked": sc, "modified": sm}
+  except Exception as e: adv("warn", "internal", str(e))
+  rep = {"mode": "advisory_non_blocking", "summary": {f"n_{k}": sum(x["severity"] == k for x in advs) for k in ("high", "medium", "warn")}, "checks": chk, "advisories": advs}
+  outp.write_text(json.dumps(clean_json(rep), ensure_ascii=False, indent=2, allow_nan=False), "utf-8")
+  s, bf = rep["summary"], chk.get("backfill", {})
+  print(f"[audit_output] high={s['n_high']} med={s['n_medium']} warn={s['n_warn']} backfill={bf.get('rep','-')}/{bf.get('n',0)} pngs={len(chk.get('pngs',[]))} sha_mod={len(chk.get('immutability',{}).get('modified',[]))} -> {outp}")
+  for x in advs[:10]: print(f"  [{x['severity'].upper()}] ({x['area']}) {x['message']}")
+  return 0
 
-    if checks.get("result_json_valid"):
-        gcid = res.get("case_id")
-        if exp_cid and exp_cid != "unknown" and gcid != exp_cid: adv("high", "contract", f"case_id mismatch: expected '{exp_cid}', got '{gcid}'.")
-        elif gcid in (None, ""): adv("high", "contract", "Missing 'case_id' in result.json.")
-
-        ael_set = {"uncertainty", "limitations", "anomalies", "exceptions", "change_records"}
-        miss_f = [f for f in req_f if f not in res or res[f] is None or res[f] in ("", {}) or (res[f] == [] and f not in ael_set)]
-        checks.update({"required_contract_fields": req_f, "missing_or_empty_contract_fields": miss_f})
-        if miss_f: adv("high", "contract", f"Missing/empty output_contract fields: {miss_f}")
-
-        for mk, al, ael in [("status", ("status",), False), ("sources", ("sources", "provenance", "data_sources", "evidence"), False), ("uncertainty", ("uncertainty", "limitations", "anomalies", "exceptions"), True), ("change_records", ("change_records", "cleaning_rules", "cleaning_audit", "reproducibility"), True)]:
-            if not any(a in res and res[a] not in (None, "") and (ael or res[a] not in ([], {})) for a in al):
-                adv("medium", "honesty", f"Recommend populating '{mk}' in result.json.")
-
-        ph = scan_ph(json.dumps(res, ensure_ascii=False)) + scan_exact_ph(res)
-        if ph: adv("high", "placeholder", f"Placeholder tokens in result.json: {ph[:5]}")
-        broken: list[str] = []
-        find_broken_refs(res, odir, wdir, broken)
-        broken = list(dict.fromkeys(broken))
-        checks["broken_file_references"] = broken
-        if broken: adv("medium", "artifacts", f"Referenced output file(s) missing: {broken[:5]}")
-
-    miss_fl = [rf for rf in req_fl if not resolve_file(rf, odir, wdir).exists() or resolve_file(rf, odir, wdir).stat().st_size == 0]
-    checks.update({"required_contract_files": req_fl, "missing_contract_files": miss_fl})
-    if miss_fl: adv("high", "contract", f"Missing/empty required_files: {miss_fl}")
-
-    rtexts, rfiles = [], []
-    if odir.exists():
-        for p in sorted(odir.rglob("*.md")):
-            txt = p.read_text(encoding="utf-8-sig", errors="replace")
-            rtexts.append(txt); rfiles.append(str(p))
-            ph = scan_ph(txt)
-            if ph: adv("high", "placeholder", f"Placeholder tokens in {p.name}: {ph[:5]}")
-    rnums = collect_nums("\n".join(rtexts)) if rtexts else []
-    cnums = collect_nums("\n".join(rtexts) + "\n" + json.dumps(res, ensure_ascii=False))
-
-    fcands = ([Path(args.facts)] if args.facts and Path(args.facts).exists() else [])
-    if wdir.exists():
-        for pat in ("analysis_facts.json", "*analysis*.json", "*stats*.json"): fcands.extend(sorted(wdir.glob(pat)))
-    facts, apngs, seen = {}, set(), set()
-    for fp in fcands:
-        rp = str(fp.resolve())
-        if rp in seen or not fp.exists(): continue
-        seen.add(rp)
-        try: obj = json.loads(fp.read_text(encoding="utf-8-sig"))
-        except Exception: continue
-        if not isinstance(obj, dict): continue
-        if isinstance(obj.get("facts"), dict):
-            for fk, fv in obj["facts"].items(): facts[fk if fk not in facts else f"{fp.stem}.{fk}"] = fv
-        for fa in obj.get("figures") or []:
-            if isinstance(fa, dict) and fa.get("png_path"):
-                apngs.add(Path(fa["png_path"]).name)
-                for w in fa.get("warnings") or []: adv("medium", "visual", f"{Path(fa['png_path']).name}: {w}")
-        if isinstance(obj.get("cleaning_audits"), dict):
-            for cn, ca in obj["cleaning_audits"].items():
-                if isinstance(ca, dict) and ca.get("mixed_unit_columns"):
-                    adv("medium", "cleaning", f"Cleaning '{cn}': MIXED_UNITS_DETECTED in {list(ca['mixed_unit_columns'].keys())}.")
-
-    ma, ua, mr, ur, drift = [], [], [], [], []
-    for fk, fm in facts.items():
-        val = fm.get("value") if isinstance(fm, dict) else fm
-        unit = str(fm.get("unit", "")) if isinstance(fm, dict) else ""
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
-            fv = float(val)
-            (ma if num_matches(fv, cnums, unit) else ua).append(f"{fk}={val}")
-            if rtexts:
-                if num_matches(fv, rnums, unit): mr.append(fk)
-                else:
-                    ur.append(f"{fk}={val}")
-                    nd = near_drift(fv, rnums)
-                    if nd is not None: drift.append(f"{fk}: computed={val} vs report_near={nd}")
-    nf = len(ma) + len(ua)
-    cr, rr = (len(ma) / nf if nf else 1.0), (len(mr) / nf if (rtexts and nf) else None)
-    checks["backfill_reconciliation"] = {"n_numeric_facts_checked": nf, "n_matched": len(ma), "match_ratio": round(cr, 4), "unmatched_sample": ua[:12], "report_md_n_matched": len(mr) if rtexts else None, "report_md_match_ratio": round(rr, 4) if rr is not None else None, "report_md_unmatched_sample": ur[:12] if rtexts else [], "potential_drift": drift[:8]}
-    if nf > 0 and cr < 0.5: adv("medium", "backfill", f"Low numeric back-fill coverage ({len(ma)}/{nf}).")
-    elif rtexts and nf > 0 and rr is not None and rr < 0.5: adv("medium", "backfill", f"Low numeric back-fill in report.md ({len(mr)}/{nf}).")
-    if drift: adv("medium", "backfill_drift", f"Potential hand-copy drift in report.md: {drift[:4]}")
-
-    ofiles = [str(p.relative_to(odir)).replace("\\", "/") for p in sorted(odir.rglob("*")) if p.is_file()] if odir.exists() else []
-    efiles = [str(p.relative_to(odir)).replace("\\", "/") for p in sorted(odir.rglob("*")) if p.is_file() and p.stat().st_size == 0] if odir.exists() else []
-    if efiles: adv("high", "artifacts", f"Zero-byte files in /app/output: {efiles}")
-    if odir.exists():
-        for png in sorted(odir.rglob("*.png")):
-            if png.stat().st_size > 0 and png.name not in apngs:
-                for w in quick_png_check(png): adv("medium", "visual", f"{png.name}: {w}")
-
-    checks.update({"output_files": ofiles, "report_files": rfiles})
-    rep = {"mode": "advisory_non_blocking", "summary": {"n_high": sum(a["severity"] == "high" for a in advs), "n_medium": sum(a["severity"] == "medium" for a in advs), "n_warn": sum(a["severity"] == "warn" for a in advs), "n_output_files": len(ofiles)}, "checks": checks, "advisories": advs}
-    apath.write_text(json.dumps(sanitize_json(rep), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-    s = rep["summary"]
-    print(f"[audit_output] files={s['n_output_files']} advisories(high={s['n_high']}, med={s['n_medium']}) backfill={len(ma)}/{nf} -> {apath}")
-    for a in advs[:8]: print(f"  [{a['severity'].upper()}] ({a['area']}) {a['message']}")
-    return 0
-
-if __name__ == "__main__":
-    sys.exit(main())
+if __name__ == "__main__": sys.exit(main())
