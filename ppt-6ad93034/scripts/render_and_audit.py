@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Step 4: Advisory OOXML integrity, native-chart guard, dark/light WCAG contrast,
-master decorative occlusion, speaker-notes redundancy audit + real PDF/PNG rendering.
-Strictly non-blocking (exits 0 on advisory findings).
+"""Step 4: Advisory OOXML geometry/content/evidence audit + real PDF/PNG rendering.
+Non-blocking by design: exits 0 on advisory warnings so the calling Agent can fix
+specific slides without wasting its step budget in retry loops.
 """
 
 from __future__ import annotations
 
+import argparse
+import os
+import platform
+import shutil
+import subprocess
 import sys
-
-sys.dont_write_bytecode = True
-
-import argparse, platform, shutil, subprocess, tempfile
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -18,28 +20,35 @@ from pptx import Presentation
 from pptx.enum.shapes import PP_PLACEHOLDER
 
 from common import (
-    DEFAULT_CLRMAP, NS_A, NS_P, atomic_write_json, atomic_write_text, classify_bg_polarity,
-    compact_text, compute_text_overlap, detect_decorative_zones, emu_to_in, ensure_dir,
-    estimate_text_height_pt, extract_theme_color_map, find_executable, has_placeholder_tokens,
-    has_python_pkg, probe_environment, read_json, resolve_default_text_rgb, resolve_ooxml_fill_rgb,
-    resolve_slide_or_layout_bg_rgb, rgb_to_hex, scan_pptx_native_charts, verify_pptx_zip_xml,
-    wcag_contrast_ratio,
+    atomic_write_json,
+    atomic_write_text,
+    compact_text,
+    emu_to_in,
+    ensure_dir,
+    estimate_text_height_pt,
+    find_executable,
+    has_placeholder_tokens,
+    has_python_pkg,
+    probe_environment,
+    read_json,
 )
 
-CHROME_PH = {PP_PLACEHOLDER.DATE, PP_PLACEHOLDER.FOOTER, PP_PLACEHOLDER.SLIDE_NUMBER, PP_PLACEHOLDER.HEADER}
-
-
-def _issue(issues: list[dict[str, Any]], slide_num: int, kind: str, msg: str, suggestion: str = "", severity: str = "warning", shape: str | None = None) -> None:
-    d: dict[str, Any] = {"slide_number": slide_num, "type": kind, "severity": severity, "message": msg}
-    if shape:
-        d["shape"] = shape
-    if suggestion:
-        d["suggestion"] = suggestion
-    issues.append(d)
+CHROME_PLACEHOLDER_TYPES = {
+    PP_PLACEHOLDER.DATE,
+    PP_PLACEHOLDER.FOOTER,
+    PP_PLACEHOLDER.SLIDE_NUMBER,
+    PP_PLACEHOLDER.HEADER,
+}
 
 
 def bbox_intersection_area(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
-    return max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])) * max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+    ax1, ay1, aw, ah = a
+    bx1, by1, bw, bh = b
+    ax2, ay2 = ax1 + aw, ay1 + ah
+    bx2, by2 = bx1 + bw, by1 + bh
+    ix = max(0.0, min(ax2, bx2) - max(ax1, bx1))
+    iy = max(0.0, min(ay2, by2) - max(ay1, by1))
+    return ix * iy
 
 
 def export_pdf_via_libreoffice(pptx_path: Path, pdf_out: Path) -> tuple[bool, str]:
@@ -48,9 +57,23 @@ def export_pdf_via_libreoffice(pptx_path: Path, pdf_out: Path) -> tuple[bool, st
         return False, "soffice/libreoffice not found in PATH"
     ensure_dir(pdf_out.parent)
     with tempfile.TemporaryDirectory(prefix="lo_export_") as tmpdir:
-        tp = Path(tmpdir)
-        prof, out_dir = ensure_dir(tp / "profile"), ensure_dir(tp / "out")
-        cmd = [soffice, f"-env:UserInstallation={prof.resolve().as_uri()}", "--headless", "--norestore", "--convert-to", "pdf", "--outdir", str(out_dir), str(pptx_path.resolve())]
+        tmp_path = Path(tmpdir)
+        profile_dir = tmp_path / "profile"
+        out_dir = tmp_path / "out"
+        ensure_dir(profile_dir)
+        ensure_dir(out_dir)
+        profile_uri = profile_dir.resolve().as_uri()
+        cmd = [
+            soffice,
+            f"-env:UserInstallation={profile_uri}",
+            "--headless",
+            "--norestore",
+            "--convert-to",
+            "pdf",
+            "--outdir",
+            str(out_dir),
+            str(pptx_path.resolve()),
+        ]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
             produced = out_dir / f"{pptx_path.stem}.pdf"
@@ -63,16 +86,31 @@ def export_pdf_via_libreoffice(pptx_path: Path, pdf_out: Path) -> tuple[bool, st
 
 
 def export_pdf_via_powerpoint_com(pptx_path: Path, pdf_out: Path) -> tuple[bool, str]:
+    """Windows-only local verification fallback using installed Microsoft PowerPoint COM."""
     if platform.system() != "Windows":
         return False, "not Windows"
     ensure_dir(pdf_out.parent)
-    src, dst = str(pptx_path.resolve()).replace("'", "''"), str(pdf_out.resolve()).replace("'", "''")
-    ps = (
-        "$ErrorActionPreference='Stop'; $pp=New-Object -ComObject PowerPoint.Application; "
-        f"try {{ $p=$pp.Presentations.Open('{src}',$true,$false,$false); $p.SaveAs('{dst}',32); $p.Close(); }} finally {{ $pp.Quit(); }}"
+    src = str(pptx_path.resolve()).replace("'", "''")
+    dst = str(pdf_out.resolve()).replace("'", "''")
+    ps_script = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$pp = New-Object -ComObject PowerPoint.Application; "
+        "try { "
+        f"  $pres = $pp.Presentations.Open('{src}', $true, $false, $false); "
+        f"  $pres.SaveAs('{dst}', 32); "
+        "  $pres.Close(); "
+        "} finally { "
+        "  $pp.Quit(); "
+        "}"
     )
     try:
-        proc = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=120, check=False)
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
         if proc.returncode == 0 and pdf_out.exists() and pdf_out.stat().st_size > 0:
             return True, "powerpoint_com"
         return False, f"powerpoint_com failed: {(proc.stderr or proc.stdout).strip()[:240]}"
@@ -84,13 +122,22 @@ def render_pdf_to_pngs(pdf_path: Path, previews_dir: Path, dpi: int = 150) -> tu
     ensure_dir(previews_dir)
     for old in previews_dir.glob("slide-*.png"):
         old.unlink(missing_ok=True)
+
     pdftoppm = find_executable(["pdftoppm"])
     if pdftoppm:
         prefix = previews_dir / "raw_slide"
         try:
-            if subprocess.run([pdftoppm, "-png", "-r", str(dpi), str(pdf_path), str(prefix)], capture_output=True, text=True, timeout=120, check=False).returncode == 0:
-                renamed = []
-                for idx, rf in enumerate(sorted(previews_dir.glob("raw_slide-*.png")), start=1):
+            proc = subprocess.run(
+                [pdftoppm, "-png", "-r", str(dpi), str(pdf_path), str(prefix)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            if proc.returncode == 0:
+                raw_files = sorted(previews_dir.glob("raw_slide-*.png"))
+                renamed: list[str] = []
+                for idx, rf in enumerate(raw_files, start=1):
                     target = previews_dir / f"slide-{idx:02d}.png"
                     rf.replace(target)
                     renamed.append(target.as_posix())
@@ -98,20 +145,26 @@ def render_pdf_to_pngs(pdf_path: Path, previews_dir: Path, dpi: int = 150) -> tu
                     return renamed, len(renamed), "pdftoppm"
         except Exception:
             pass
+
     if has_python_pkg("pymupdf") or has_python_pkg("fitz"):
         try:
             import pymupdf as fitz
         except ImportError:
             import fitz
+
         doc = fitz.open(str(pdf_path))
-        mat, out_paths = fitz.Matrix(dpi / 72.0, dpi / 72.0), []
+        zoom = dpi / 72.0
+        mat = fitz.Matrix(zoom, zoom)
+        out_paths: list[str] = []
         for idx in range(len(doc)):
+            pix = doc[idx].get_pixmap(matrix=mat, alpha=False)
             target = previews_dir / f"slide-{idx + 1:02d}.png"
-            doc[idx].get_pixmap(matrix=mat, alpha=False).save(str(target))
+            pix.save(str(target))
             out_paths.append(target.as_posix())
-        n = len(doc)
+        page_count = len(doc)
         doc.close()
-        return out_paths, n, "pymupdf"
+        return out_paths, page_count, "pymupdf"
+
     return [], 0, "unavailable"
 
 
@@ -120,366 +173,494 @@ def inspect_png_blankness(png_paths: list[str]) -> list[dict[str, Any]]:
     if not has_python_pkg("PIL"):
         return alerts
     from PIL import Image, ImageStat
+
     for idx, pstr in enumerate(png_paths, start=1):
         try:
             with Image.open(pstr).convert("L") as im:
-                sd = ImageStat.Stat(im).stddev[0]
-                if sd < 2.0:
-                    _issue(alerts, idx, "nearly_blank_render", f"Rendered PNG {Path(pstr).name} has low contrast (stddev={sd:.2f}).")
+                stat = ImageStat.Stat(im)
+                stddev = stat.stddev[0] if stat.stddev else 0.0
+                if stddev < 2.0:
+                    alerts.append(
+                        {
+                            "slide_number": idx,
+                            "type": "nearly_blank_render",
+                            "severity": "warning",
+                            "message": f"Rendered PNG {Path(pstr).name} has very low contrast (stddev={stddev:.2f}); check for invisible text or failed export.",
+                        }
+                    )
         except Exception as exc:
-            _issue(alerts, idx, "corrupt_preview_png", f"Failed to inspect {pstr}: {exc}")
+            alerts.append(
+                {
+                    "slide_number": idx,
+                    "type": "corrupt_preview_png",
+                    "severity": "warning",
+                    "message": f"Failed to inspect {pstr}: {exc}",
+                }
+            )
     return alerts
 
 
-def _resolve_shape_fg_rgb(sh: Any, slide: Any, theme_rgb_map: dict[str, tuple[int, int, int]]) -> tuple[tuple[int, int, int], float, bool]:
-    default_fg, default_pt = resolve_default_text_rgb(slide, theme_rgb_map), (24.0 if sh == slide.shapes.title else 15.0)
-    found_rgb, min_pt, any_bold, layout_fg = None, None, False, None
-    if sh.is_placeholder:
-        try:
-            pidx = sh.placeholder_format.idx
-            for lph in slide.slide_layout.placeholders:
-                if lph.placeholder_format.idx == pidx:
-                    dr = lph._element.find(f".//{{{NS_A}}}lstStyle//{{{NS_A}}}defRPr")
-                    layout_fg = resolve_ooxml_fill_rgb(dr, theme_rgb_map, DEFAULT_CLRMAP)
-                    break
-        except Exception:
-            pass
-    for para in sh.text_frame.paragraphs:
-        if not para.text.strip():
-            continue
-        p_rgb = resolve_ooxml_fill_rgb(para._p.find(f"{{{NS_A}}}pPr/{{{NS_A}}}defRPr"), theme_rgb_map, DEFAULT_CLRMAP)
-        if para.font and para.font.size:
-            min_pt = para.font.size.pt if min_pt is None else min(min_pt, para.font.size.pt)
-        any_bold = any_bold or bool(para.font and para.font.bold)
-        for run in para.runs:
-            if not run.text.strip():
-                continue
-            r_rgb = resolve_ooxml_fill_rgb(run._r.find(f"{{{NS_A}}}rPr"), theme_rgb_map, DEFAULT_CLRMAP)
-            if r_rgb and found_rgb is None:
-                found_rgb = r_rgb
-            if run.font and run.font.size:
-                min_pt = run.font.size.pt if min_pt is None else min(min_pt, run.font.size.pt)
-            any_bold = any_bold or bool(run.font and run.font.bold)
-        if found_rgb is None and p_rgb:
-            found_rgb = p_rgb
-    return (found_rgb or layout_fg or default_fg), (min_pt if min_pt is not None else default_pt), any_bold
-
-
-def run_ooxml_audit(pptx_path: Path, profile: dict[str, Any], spec: dict[str, Any], diff_log: dict[str, Any]) -> dict[str, Any]:
-    zip_check = verify_pptx_zip_xml(pptx_path)
-    issues: list[dict[str, Any]] = []
-    if not zip_check["ok"]:
-        _issue(issues, 0, "zip_xml_integrity_error", f"ZIP/XML issues: bad_zip={zip_check['bad_zip_member']} xml={zip_check['xml_errors']} rels={zip_check['broken_rels']}", "Rebuild PPTX and verify OOXML relationship targets.")
-
+def run_ooxml_audit(
+    pptx_path: Path,
+    profile: dict[str, Any],
+    spec: dict[str, Any],
+    diff_log: dict[str, Any],
+) -> dict[str, Any]:
     prs = Presentation(str(pptx_path))
-    sw, sh_in, actual_slides = emu_to_in(prs.slide_width), emu_to_in(prs.slide_height), len(prs.slides)
-    theme_rgb_map, used_fonts = extract_theme_color_map(prs), set()
+    slide_w = emu_to_in(prs.slide_width)
+    slide_h = emu_to_in(prs.slide_height)
+    actual_slides = len(prs.slides)
 
+    issues: list[dict[str, Any]] = []
+    used_fonts: set[str] = set()
+
+    # 1. Slide count check
     target_slides = (profile.get("constraints") or {}).get("target_slide_count") or spec.get("target_slide_count")
-    slide_count_match = (actual_slides == target_slides) if isinstance(target_slides, int) else None
-    if slide_count_match is False:
-        _issue(issues, 0, "slide_count_mismatch", f"Expected {target_slides} slides, got {actual_slides}.", "Adjust deck_spec.json slides array.")
+    slide_count_match: bool | None = None
+    if isinstance(target_slides, int):
+        slide_count_match = actual_slides == target_slides
+        if not slide_count_match:
+            issues.append(
+                {
+                    "slide_number": 0,
+                    "type": "slide_count_mismatch",
+                    "severity": "warning",
+                    "message": f"Expected {target_slides} slides per workorder/spec, but output PPTX has {actual_slides} slides.",
+                    "suggestion": "Adjust deck_spec.json slides array to match requested slide count or document constraint exception.",
+                }
+            )
 
+    # 2. Template dimensions & inheritance check
     tmpl_info = profile.get("template_info") or {}
     dims_match = True
     if tmpl_info.get("slide_width_in") and tmpl_info.get("slide_height_in"):
-        if abs(sw - float(tmpl_info["slide_width_in"])) > 0.05 or abs(sh_in - float(tmpl_info["slide_height_in"])) > 0.05:
+        if (
+            abs(slide_w - float(tmpl_info["slide_width_in"])) > 0.05
+            or abs(slide_h - float(tmpl_info["slide_height_in"])) > 0.05
+        ):
             dims_match = False
-            _issue(issues, 0, "template_dimension_mismatch", f"Dims ({sw}x{sh_in}in) differ from template ({tmpl_info['slide_width_in']}x{tmpl_info['slide_height_in']}in).", "Open target-template.pptx directly.")
-    master_chain_ok = len(prs.slide_masters) >= 1 and bool(diff_log.get("master_preserved", True)) and dims_match
+            issues.append(
+                {
+                    "slide_number": 0,
+                    "type": "template_dimension_mismatch",
+                    "severity": "warning",
+                    "message": f"Output dimensions ({slide_w}x{slide_h}in) differ from template ({tmpl_info['slide_width_in']}x{tmpl_info['slide_height_in']}in).",
+                    "suggestion": "Ensure target-template.pptx is opened directly rather than creating a blank deck.",
+                }
+            )
 
-    # Native OOXML chart & embedded .xlsx guard
-    out_charts = scan_pptx_native_charts(pptx_path)
-    out_by_sl: dict[int, list[dict[str, Any]]] = {}
-    out_xlsx_total = out_xlsx_ok = 0
-    for ch in out_charts:
-        out_by_sl.setdefault(int(ch["source_slide_index"]), []).append(ch)
-        for wb in ch.get("embedded_workbooks") or []:
-            out_xlsx_total += 1
-            if wb.get("xlsx_readable"):
-                out_xlsx_ok += 1
-            else:
-                _issue(issues, ch["source_slide_index"], "CORRUPT_CHART_WORKBOOK", f"Chart {ch['chart_part']} workbook {wb.get('part')} unreadable.", "Re-migrate via build_or_edit_deck.py.")
-
-    start_p = profile.get("starting_deck_path") or diff_log.get("starting_deck_used")
-    src_charts, expected_n, unmigrated = [], 0, []
-    if start_p and Path(start_p).exists():
-        src_charts = scan_pptx_native_charts(Path(start_p))
-        excl = {
-            int(x["source_slide_index"]) for x in (spec.get("slides") or [])
-            if isinstance(x.get("source_slide_index"), int) and (str(x.get("action") or "").lower() == "delete" or x.get("preserve_source_charts") is False)
-        } | {
-            int(d["source_slide_index"]) for d in (diff_log.get("slide_diffs") or [])
-            if d.get("action") == "delete" and isinstance(d.get("source_slide_index"), int)
-        }
-        exp_charts = [c for c in src_charts if c["source_slide_index"] not in excl]
-        expected_n = len(exp_charts)
-        mig_set = {(m.get("source_slide_index"), m.get("source_chart_part")) for m in (diff_log.get("migrated_charts") or [])}
-        kept_map = {
-            int(d["source_slide_index"]): int(d["output_slide_number"]) for d in (diff_log.get("slide_diffs") or [])
-            if d.get("action") in ("keep", "edit") and isinstance(d.get("source_slide_index"), int) and isinstance(d.get("output_slide_number"), int)
-        }
-        out_sigs = [(tuple(c.get("chart_types") or []), int(c.get("series_count") or 0)) for c in out_charts]
-        used_sigs: set[int] = set()
-        for sc in exp_charts:
-            sidx = int(sc["source_slide_index"])
-            matched = (sidx in kept_map and bool(out_by_sl.get(kept_map[sidx]))) or ((sidx, sc["chart_part"]) in mig_set and len(out_charts) > 0)
-            if not matched:
-                sig = (tuple(sc.get("chart_types") or []), int(sc.get("series_count") or 0))
-                for i_s, osig in enumerate(out_sigs):
-                    if i_s not in used_sigs and osig == sig:
-                        used_sigs.add(i_s)
-                        matched = True
-                        break
-            if not matched:
-                unmigrated.append(sc)
-                _issue(issues, sidx, "UNMIGRATED_NATIVE_CHART", f"Native OOXML chart from Slide {sidx} (`{sc['chart_part']}`, types={sc.get('chart_types')}, series={sc.get('series_count')}) lost.", f"Declare native_chart: {{\"source_slide_index\": {sidx}}} in deck_spec.json.")
-
+    # 3. Per-slide geometry, text overflow, placeholder, token, and image integrity audit
     counters = {
-        "out_of_bounds": 0, "overlaps": 0, "estimated_overflows": 0, "tiny_fonts": 0, "empty_placeholders": 0,
-        "unresolved_tokens": 0, "image_distortions": 0, "missing_speaker_notes": 0, "missing_evidence_refs": 0,
-        "wcag_low_contrast": 0, "master_decoration_occlusion": 0, "notes_body_redundancy": 0,
-        "unmigrated_native_charts": len(unmigrated),
+        "out_of_bounds": 0,
+        "overlaps": 0,
+        "estimated_overflows": 0,
+        "tiny_fonts": 0,
+        "empty_placeholders": 0,
+        "unresolved_tokens": 0,
+        "image_distortions": 0,
+        "missing_speaker_notes": 0,
+        "missing_evidence_refs": 0,
     }
-    active_specs = [s for s in (spec.get("slides") or []) if str(s.get("action") or "").lower() != "delete"]
+
+    spec_active_slides = [s for s in (spec.get("slides") or []) if str(s.get("action") or "").lower() != "delete"]
 
     for s_idx, slide in enumerate(prs.slides, start=1):
-        cboxes: list[tuple[str, tuple[float, float, float, float]]] = []
-        slide_bg = resolve_slide_or_layout_bg_rgb(slide, theme_rgb_map)
-        bg_pol = classify_bg_polarity(slide_bg)
-        deco_zones, _ = detect_decorative_zones(slide.slide_layout, sw, sh_in)
-        lay_ph_boxes = {}
-        for lph in slide.slide_layout.placeholders:
-            try:
-                lay_ph_boxes[int(lph.placeholder_format.idx)] = (emu_to_in(lph.left), emu_to_in(lph.top), emu_to_in(lph.width), emu_to_in(lph.height))
-            except Exception:
-                pass
-        body_parts: list[str] = []
+        content_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
 
         for sh in slide.shapes:
-            l, t, w, h = emu_to_in(sh.left), emu_to_in(sh.top), emu_to_in(sh.width), emu_to_in(sh.height)
+            left = emu_to_in(sh.left)
+            top = emu_to_in(sh.top)
+            w = emu_to_in(sh.width)
+            h = emu_to_in(sh.height)
             if sh.has_table:
-                h = max(h, round(sum(emu_to_in(r.height) for r in sh.table.rows), 3))
-            is_chrome, ph_idx = False, None
+                row_sum_h = sum(emu_to_in(r.height) for r in sh.table.rows)
+                if row_sum_h > h:
+                    h = round(row_sum_h, 3)
+
+            is_chrome = False
             if sh.is_placeholder:
                 try:
-                    ph_idx = int(sh.placeholder_format.idx)
-                    is_chrome = sh.placeholder_format.type in CHROME_PH
+                    if sh.placeholder_format.type in CHROME_PLACEHOLDER_TYPES:
+                        is_chrome = True
                 except Exception:
                     pass
-            is_bg = w >= sw * 0.96 and h >= sh_in * 0.96
-            if not is_bg and (l < -0.08 or t < -0.08 or l + w > sw + 0.08 or t + h > sh_in + 0.08):
+
+            # Out of bounds check (allow small 0.08in bleed tolerance; skip full-bleed background shapes)
+            is_bg = w >= slide_w * 0.96 and h >= slide_h * 0.96
+            if not is_bg and (left < -0.08 or top < -0.08 or left + w > slide_w + 0.08 or top + h > slide_h + 0.08):
                 counters["out_of_bounds"] += 1
-                _issue(issues, s_idx, "out_of_bounds", f"Shape '{sh.name}' [{l},{t},{w},{h}] exceeds slide ({sw}x{sh_in}in).", "Shift inside safe margins.", shape=sh.name)
-            if not is_bg and not is_chrome and sh.has_text_frame and sh.text_frame.text.strip() and (w <= 0.15 or h <= 0.15):
-                counters["out_of_bounds"] += 1
-                _issue(issues, s_idx, "collapsed_shape_geometry", f"Shape '{sh.name}' collapsed ({w}x{h}in).", "Set explicit 4D box coordinates.", shape=sh.name)
+                issues.append(
+                    {
+                        "slide_number": s_idx,
+                        "type": "out_of_bounds",
+                        "severity": "warning",
+                        "shape": sh.name,
+                        "message": f"Shape '{sh.name}' box [{left}, {top}, {w}, {h}] extends beyond slide ({slide_w}x{slide_h}in).",
+                        "suggestion": "Reduce width/height or shift shape inside safe slide margins.",
+                    }
+                )
 
-            if not is_bg and not is_chrome and w > 0.15 and h > 0.15 and (sh.has_table or sh.shape_type == 13 or sh.has_chart or (sh.has_text_frame and sh.text_frame.text.strip())):
-                cboxes.append((sh.name, (l, t, w, h)))
-                is_nat_ph = ph_idx in lay_ph_boxes and all(abs(a - b) <= 0.08 for a, b in zip((l, t, w, h), lay_ph_boxes[ph_idx]))
-                if not is_nat_ph:
-                    for dz in deco_zones:
-                        zb = tuple(dz["box_in"])
-                        inter = bbox_intersection_area((l, t, w, h), zb)
-                        if inter > 0.08 and min(w * h, zb[2] * zb[3]) > 0 and (inter / min(w * h, zb[2] * zb[3])) > 0.15:
-                            counters["master_decoration_occlusion"] += 1
-                            _issue(issues, s_idx, "master_decoration_occlusion", f"Shape '{sh.name}' occludes {dz['source']} decoration '{dz['name']}' ({inter:.2f} sq.in).", "Keep shapes inside safe_content_box_in.", shape=sh.name)
+            if not is_bg and not is_chrome and sh.has_text_frame and sh.text_frame.text.strip():
+                if w <= 0.15 or h <= 0.15:
+                    counters["out_of_bounds"] += 1
+                    issues.append(
+                        {
+                            "slide_number": s_idx,
+                            "type": "collapsed_shape_geometry",
+                            "severity": "warning",
+                            "shape": sh.name,
+                            "message": f"Non-empty text shape '{sh.name}' has collapsed geometry ({w}x{h}in).",
+                            "suggestion": "Write explicit left/top/width/height coordinates when resizing placeholders.",
+                        }
+                    )
 
-            if sh.is_placeholder and not is_chrome and sh.has_text_frame and not sh.text_frame.text.strip() and not sh.has_table and sh.shape_type != 13 and not sh.has_chart:
-                counters["empty_placeholders"] += 1
-                _issue(issues, s_idx, "empty_placeholder", f"Empty placeholder '{sh.name}' on slide {s_idx}.", "Populate or prune placeholder.", shape=sh.name)
+            if not is_bg and not is_chrome and w > 0.15 and h > 0.15:
+                if sh.has_text_frame or sh.has_table or sh.shape_type == 13:
+                    # Only track non-empty text shapes or pictures/tables for overlap
+                    if sh.has_table or sh.shape_type == 13 or (sh.has_text_frame and sh.text_frame.text.strip()):
+                        content_boxes.append((sh.name, (left, top, w, h)))
 
-            if sh.has_text_frame and sh.text_frame.text.strip():
-                txt = sh.text_frame.text.strip()
-                if not is_chrome:
-                    body_parts.append(txt)
-                toks = has_placeholder_tokens(txt)
-                if toks:
-                    counters["unresolved_tokens"] += 1
-                    _issue(issues, s_idx, "unresolved_placeholder_token", f"Unresolved token(s) {toks} in '{sh.name}'.", "Replace with grounded content.", shape=sh.name)
-                pspecs, min_pt, def_pt = [], None, (24.0 if sh == slide.shapes.title else 15.0)
-                for para in sh.text_frame.paragraphs:
-                    pts = []
-                    for obj in [para, *para.runs]:
-                        if obj.font and obj.font.name:
-                            used_fonts.add(obj.font.name)
-                        if obj.font and obj.font.size:
-                            pts.append(obj.font.size.pt)
-                    ept = min(pts) if pts else def_pt
-                    min_pt = ept if min_pt is None else min(min_pt, ept)
-                    pspecs.append((para.text, ept, para.space_after.pt if para.space_after else 4.0))
-                if not is_chrome and min_pt is not None and min_pt < 9.5:
-                    counters["tiny_fonts"] += 1
-                    _issue(issues, s_idx, "tiny_font", f"Small font ({min_pt:.1f}pt) in '{sh.name}'.", "Keep body >= 12pt.", "info", sh.name)
-                if not is_chrome and h > 0.25 and w > 0.5:
-                    est_h, est_l = estimate_text_height_pt(pspecs, w)
-                    if est_h > h * 72.0 * 1.15:
-                        counters["estimated_overflows"] += 1
-                        _issue(issues, s_idx, "estimated_text_overflow", f"Text in '{sh.name}' (~{est_h:.0f}pt / {est_l} lines) exceeds box ({h * 72:.0f}pt).", "Condense bullets or split slide.", shape=sh.name)
-                if not is_chrome:
-                    eff_bg = resolve_ooxml_fill_rgb(sh._element.find(f"{{{NS_P}}}spPr"), theme_rgb_map, DEFAULT_CLRMAP) or slide_bg
-                    fg_rgb, ept, is_b = _resolve_shape_fg_rgb(sh, slide, theme_rgb_map)
-                    req_r = 3.0 if (ept >= 18.0 or (is_b and ept >= 14.0)) else 4.5
-                    cr = wcag_contrast_ratio(fg_rgb, eff_bg)
-                    if cr < req_r:
-                        counters["wcag_low_contrast"] += 1
-                        _issue(issues, s_idx, "wcag_low_contrast", f"Low WCAG contrast in '{sh.name}': fg={rgb_to_hex(fg_rgb)} on {bg_pol} bg={rgb_to_hex(eff_bg)} (CR={cr}:1 < {req_r}:1).", "Adjust foreground/background contrast.", shape=sh.name)
+            # Empty leftover placeholder check
+            if sh.is_placeholder and not is_chrome:
+                empty_txt = sh.has_text_frame and not sh.text_frame.text.strip()
+                if empty_txt and not sh.has_table and sh.shape_type != 13:
+                    counters["empty_placeholders"] += 1
+                    issues.append(
+                        {
+                            "slide_number": s_idx,
+                            "type": "empty_placeholder",
+                            "severity": "warning",
+                            "shape": sh.name,
+                            "message": f"Leftover empty placeholder '{sh.name}' on slide {s_idx}.",
+                            "suggestion": "Populate or prune unused placeholder to avoid empty prompt boxes.",
+                        }
+                    )
 
+            # Text frame checks: tokens, font size, overflow estimation
+            if sh.has_text_frame:
+                full_txt = sh.text_frame.text.strip()
+                if full_txt:
+                    bad_toks = has_placeholder_tokens(full_txt)
+                    if bad_toks:
+                        counters["unresolved_tokens"] += 1
+                        issues.append(
+                            {
+                                "slide_number": s_idx,
+                                "type": "unresolved_placeholder_token",
+                                "severity": "warning",
+                                "shape": sh.name,
+                                "message": f"Found unresolved token(s) {bad_toks} in '{sh.name}'.",
+                                "suggestion": "Replace with grounded evidence or document missing data honestly in exceptions.",
+                            }
+                        )
+
+                    para_specs: list[tuple[str, float, float]] = []
+                    min_seen_pt: float | None = None
+                    default_pt = 24.0 if sh == slide.shapes.title else 15.0
+
+                    for para in sh.text_frame.paragraphs:
+                        pt_sizes: list[float] = []
+                        if para.font and para.font.name:
+                            used_fonts.add(para.font.name)
+                        if para.font and para.font.size:
+                            pt_sizes.append(para.font.size.pt)
+                        for run in para.runs:
+                            if run.font and run.font.name:
+                                used_fonts.add(run.font.name)
+                            if run.font and run.font.size:
+                                pt_sizes.append(run.font.size.pt)
+                        eff_pt = min(pt_sizes) if pt_sizes else default_pt
+                        if min_seen_pt is None or eff_pt < min_seen_pt:
+                            min_seen_pt = eff_pt
+                        sp_after = para.space_after.pt if para.space_after else 4.0
+                        para_specs.append((para.text, eff_pt, sp_after))
+
+                    if not is_chrome and min_seen_pt is not None and min_seen_pt < 9.5:
+                        counters["tiny_fonts"] += 1
+                        issues.append(
+                            {
+                                "slide_number": s_idx,
+                                "type": "tiny_font",
+                                "severity": "info",
+                                "shape": sh.name,
+                                "message": f"Text in '{sh.name}' uses small font ({min_seen_pt:.1f}pt).",
+                                "suggestion": "Keep body >= 12pt and captions >= 10pt for legibility.",
+                            }
+                        )
+
+                    if not is_chrome and h > 0.25 and w > 0.5:
+                        est_h_pt, est_lines = estimate_text_height_pt(para_specs, w)
+                        avail_h_pt = h * 72.0
+                        if est_h_pt > avail_h_pt * 1.15:
+                            counters["estimated_overflows"] += 1
+                            issues.append(
+                                {
+                                    "slide_number": s_idx,
+                                    "type": "estimated_text_overflow",
+                                    "severity": "warning",
+                                    "shape": sh.name,
+                                    "message": f"Text in '{sh.name}' (~{est_h_pt:.0f}pt across {est_lines} lines) likely exceeds box height ({avail_h_pt:.0f}pt).",
+                                    "suggestion": "Condense bullets or split content across slides to prevent clipping in PDF export.",
+                                }
+                            )
+
+            # Image aspect-ratio integrity check
             if sh.shape_type == 13 and w > 0 and h > 0:
                 try:
-                    pw, ph_px = sh.image.size
-                    if pw > 0 and ph_px > 0:
-                        iar, rar = pw / ph_px, w / h
-                        if abs(rar - iar) / iar > 0.06:
+                    px_w, px_h = sh.image.size
+                    if px_w > 0 and px_h > 0:
+                        intrinsic_ar = px_w / px_h
+                        rendered_ar = w / h
+                        rel_err = abs(rendered_ar - intrinsic_ar) / intrinsic_ar
+                        if rel_err > 0.06:
                             counters["image_distortions"] += 1
-                            _issue(issues, s_idx, "image_aspect_distortion", f"Image '{sh.name}' aspect distorted {abs(rar - iar) / iar * 100:.1f}%.", "Re-insert with locked aspect ratio.", shape=sh.name)
+                            issues.append(
+                                {
+                                    "slide_number": s_idx,
+                                    "type": "image_aspect_distortion",
+                                    "severity": "warning",
+                                    "shape": sh.name,
+                                    "message": f"Image '{sh.name}' aspect ratio distorted by {rel_err * 100:.1f}% (intrinsic {intrinsic_ar:.2f} vs rendered {rendered_ar:.2f}).",
+                                    "suggestion": "Re-insert via build_or_edit_deck.py to enforce locked aspect-ratio scaling.",
+                                }
+                            )
                 except Exception:
                     pass
 
-        for i in range(len(cboxes)):
-            n1, b1 = cboxes[i]
-            for j in range(i + 1, len(cboxes)):
-                n2, b2 = cboxes[j]
+        # Pairwise shape overlap check
+        for i in range(len(content_boxes)):
+            n1, b1 = content_boxes[i]
+            area1 = b1[2] * b1[3]
+            for j in range(i + 1, len(content_boxes)):
+                n2, b2 = content_boxes[j]
+                area2 = b2[2] * b2[3]
                 inter = bbox_intersection_area(b1, b2)
-                ma = min(b1[2] * b1[3], b2[2] * b2[3])
-                if ma > 0 and (inter / ma) > 0.12 and inter > 0.08:
+                min_area = min(area1, area2)
+                if min_area > 0 and (inter / min_area) > 0.12 and inter > 0.08:
                     counters["overlaps"] += 1
-                    _issue(issues, s_idx, "shape_overlap", f"Shapes '{n1}' and '{n2}' overlap by {inter:.2f} sq.in.", "Use two-column layout or adjust box_in.")
+                    issues.append(
+                        {
+                            "slide_number": s_idx,
+                            "type": "shape_overlap",
+                            "severity": "warning",
+                            "message": f"Shapes '{n1}' and '{n2}' overlap by {inter:.2f} sq.in ({(inter / min_area) * 100:.0f}% of smaller box).",
+                            "suggestion": "Use a two-column layout or adjust figure/table box_in coordinates.",
+                        }
+                    )
 
-        notes_txt = slide.notes_slide.notes_text_frame.text.strip() if (slide.has_notes_slide and slide.notes_slide.notes_text_frame) else ""
-        if not notes_txt:
+        # Speaker notes check
+        has_notes = bool(slide.has_notes_slide and slide.notes_slide.notes_text_frame and slide.notes_slide.notes_text_frame.text.strip())
+        if not has_notes:
             counters["missing_speaker_notes"] += 1
-            _issue(issues, s_idx, "missing_speaker_notes", f"Slide {s_idx} has no speaker notes.", "Add spoken cues.", "info")
-        elif body_parts:
-            ov = compute_text_overlap(notes_txt, " ".join(body_parts))
-            if ov["notes_tokens"] >= 10 and (ov["jaccard"] >= 0.70 or (ov["notes_in_body"] >= 0.82 and ov["notes_tokens"] <= ov["body_tokens"] * 1.25)):
-                counters["notes_body_redundancy"] += 1
-                _issue(issues, s_idx, "speaker_notes_verbatim_overlap", f"Slide {s_idx} speaker notes repeat on-slide text (Jaccard={ov['jaccard']}, notes_in_body={ov['notes_in_body']}).", "Write spoken transitions rather than verbatim bullets.")
+            issues.append(
+                {
+                    "slide_number": s_idx,
+                    "type": "missing_speaker_notes",
+                    "severity": "info",
+                    "message": f"Slide {s_idx} has no speaker notes.",
+                    "suggestion": "Add concise spoken talking points and timing transition cues.",
+                }
+            )
 
-        if s_idx <= len(active_specs):
-            ss = active_specs[s_idx - 1]
-            if str(ss.get("narrative_role") or "").lower() not in ("title", "cover", "section", "divider", "closing", "ending", "qa") and not ss.get("evidence_refs"):
-                counters["missing_evidence_refs"] += 1
-                _issue(issues, s_idx, "missing_evidence_ref", f"Content slide {s_idx} ('{ss.get('slide_id')}') lacks evidence_refs.", "Bind source_id from evidence_index.json.")
+        # Evidence ref check against deck_spec
+        if s_idx <= len(spec_active_slides):
+            s_spec = spec_active_slides[s_idx - 1]
+            role = str(s_spec.get("narrative_role") or "").lower()
+            if role not in ("title", "cover", "section", "divider", "closing", "ending", "qa"):
+                if not s_spec.get("evidence_refs"):
+                    counters["missing_evidence_refs"] += 1
+                    issues.append(
+                        {
+                            "slide_number": s_idx,
+                            "type": "missing_evidence_ref",
+                            "severity": "warning",
+                            "message": f"Content slide {s_idx} ('{s_spec.get('slide_id')}') has no evidence_refs linking to source paper/material.",
+                            "suggestion": "Bind exact section/table/figure source_id values from evidence_index.json.",
+                        }
+                    )
 
-    non_destructive_ok = True if diff_log.get("mode") == "edit" else None
+    # 4. Non-destructive edit check (verify 'keep' slides match starting snapshot)
+    non_destructive_ok: bool | None = None
     if diff_log.get("mode") == "edit":
+        non_destructive_ok = True
         for entry in diff_log.get("slide_diffs") or []:
             if entry.get("action") == "keep":
-                on, bef = entry.get("output_slide_number"), entry.get("before") or {}
-                if isinstance(on, int) and 1 <= on <= actual_slides:
-                    sl = prs.slides[on - 1]
-                    cur_t = compact_text(" | ".join(s.text_frame.text.strip() for s in sl.shapes if s.has_text_frame and s.text_frame.text.strip()), 300)
-                    cur_c = sum(1 for s in sl.shapes if s.has_chart)
-                    if cur_t != bef.get("text_preview") or cur_c != int(bef.get("chart_count", 0)):
+                out_num = entry.get("output_slide_number")
+                before = entry.get("before") or {}
+                if isinstance(out_num, int) and 1 <= out_num <= actual_slides:
+                    sl = prs.slides[out_num - 1]
+                    cur_texts = " | ".join(
+                        sh.text_frame.text.strip() for sh in sl.shapes if sh.has_text_frame and sh.text_frame.text.strip()
+                    )
+                    if compact_text(cur_texts, 300) != before.get("text_preview"):
                         non_destructive_ok = False
-                        _issue(issues, on, "kept_slide_mutated", f"Slide {on} marked 'keep' differs from pre-edit baseline.", "Restore snapshot and re-apply edits.")
+                        issues.append(
+                            {
+                                "slide_number": out_num,
+                                "type": "kept_slide_mutated",
+                                "severity": "warning",
+                                "message": f"Slide {out_num} marked 'keep' differs from pre-edit baseline.",
+                                "suggestion": "Restore from snapshot and re-apply targeted edits.",
+                            }
+                        )
 
-    inst = {f.lower() for f in probe_environment().get("installed_fonts_all", [])}
-    missing_fonts = [fn for fn in sorted(used_fonts) if inst and fn and fn.lower() not in inst and not fn.startswith("+")]
+    # 5. Font availability check via fc-list
+    env = probe_environment()
+    installed_lower = {f.lower() for f in env.get("installed_fonts_all", [])}
+    missing_fonts: list[str] = []
+    if installed_lower:
+        for fn in sorted(used_fonts):
+            if fn and fn.lower() not in installed_lower and not fn.startswith("+"):
+                missing_fonts.append(fn)
+
     return {
-        "zip_xml_integrity": zip_check, "slide_count": actual_slides, "target_slide_count": target_slides,
-        "slide_count_match": slide_count_match, "slide_width_in": sw, "slide_height_in": sh_in,
-        "template_dimensions_match": dims_match, "master_preserved": master_chain_ok,
+        "slide_count": actual_slides,
+        "target_slide_count": target_slides,
+        "slide_count_match": slide_count_match,
+        "slide_width_in": slide_w,
+        "slide_height_in": slide_h,
+        "template_dimensions_match": dims_match,
+        "master_preserved": bool(diff_log.get("master_preserved", True)),
         "non_destructive_edit_ok": non_destructive_ok,
-        "native_charts_audit": {
-            "source_chart_count": len(src_charts), "expected_chart_count": expected_n,
-            "output_chart_count": len(out_charts), "unmigrated_count": len(unmigrated),
-            "embedded_xlsx_count": out_xlsx_total, "embedded_xlsx_readable_count": out_xlsx_ok,
-            "charts": [{"slide_number": c["source_slide_index"], "chart_part": c["chart_part"], "chart_types": c["chart_types"], "series_count": c["series_count"], "embedded_workbooks": c["embedded_workbooks"]} for c in out_charts],
-        },
-        "counters": counters, "used_fonts": sorted(used_fonts), "missing_system_fonts": missing_fonts, "issues": issues,
+        "counters": counters,
+        "used_fonts": sorted(used_fonts),
+        "missing_system_fonts": missing_fonts,
+        "issues": issues,
     }
 
 
 def render_audit_summary_md(report: dict[str, Any]) -> str:
-    oa, ex = report["ooxml_audit"], report["export"]
-    nca = oa.get("native_charts_audit") or {}
+    oa = report["ooxml_audit"]
+    ex = report["export"]
     lines = [
-        "# Presentation Render & Advisory Audit Summary", "",
+        "# Presentation Render & Advisory Audit Summary",
+        "",
         f"- **Slides**: {oa['slide_count']} (target: {oa['target_slide_count']}, match={oa['slide_count_match']})",
-        f"- **ZIP/XML integrity**: {oa.get('zip_xml_integrity', {}).get('ok')} | **Master preserved**: {oa['master_preserved']}",
-        f"- **Native charts**: out={nca.get('output_chart_count', 0)} / expected={nca.get('expected_chart_count', 0)} (unmigrated={nca.get('unmigrated_count', 0)}, xlsx_readable={nca.get('embedded_xlsx_readable_count', 0)}/{nca.get('embedded_xlsx_count', 0)})",
-        f"- **PDF exported**: {ex['pdf_exists']} (`{ex['renderer_backend']}`, pages={ex['pdf_pages']}) | **PNGs**: {len(ex['preview_pngs'])} (`{ex['png_backend']}`)",
-        f"- **Counters**: `{oa['counters']}`", "", "## Advisory Issues & Fix Suggestions",
+        f"- **Master preserved**: {oa['master_preserved']} | **Template dims match**: {oa['template_dimensions_match']}",
+        f"- **PDF exported**: {ex['pdf_exists']} (`{ex['renderer_backend']}`, pages={ex['pdf_pages']})",
+        f"- **PNG previews**: {len(ex['preview_pngs'])} (`{ex['png_backend']}`)",
+        f"- **Counters**: `{oa['counters']}`",
+        "",
+        "## Advisory Issues & Fix Suggestions",
     ]
-    all_iss = list(oa["issues"]) + list(ex.get("render_alerts") or [])
-    if not all_iss:
+    all_issues = list(oa["issues"]) + list(ex.get("render_alerts") or [])
+    if not all_issues:
         lines.append("- Zero advisory issues detected.")
     else:
-        for iss in all_iss[:40]:
-            lbl = f"Slide {iss['slide_number']}" if iss.get("slide_number") else "Deck"
-            lines.append(f"- [{iss.get('severity', 'info').upper()}] {lbl} `{iss.get('type')}`: {iss.get('message')} -> {iss.get('suggestion', '')}")
+        for iss in all_issues[:40]:
+            s_lbl = f"Slide {iss.get('slide_number')}" if iss.get("slide_number") else "Deck"
+            lines.append(
+                f"- [{iss.get('severity', 'info').upper()}] {s_lbl} `{iss.get('type')}`: "
+                f"{iss.get('message')} -> {iss.get('suggestion', '')}"
+            )
     if oa["missing_system_fonts"]:
-        lines.extend(["", "## Font Substitution Risk", f"- Absent from fc-list: {', '.join(oa['missing_system_fonts'])}"])
+        lines.extend(
+            [
+                "",
+                "## Font Substitution Risk",
+                f"- Fonts used but absent from fc-list: {', '.join(oa['missing_system_fonts'])}",
+            ]
+        )
     return "\n".join(lines) + "\n"
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Advisory OOXML audit and real PDF/PNG preview rendering.")
-    ap.add_argument("--pptx", default="/app/output/presentation.pptx")
-    ap.add_argument("--pdf-out", default="/app/output/presentation.pdf")
-    ap.add_argument("--previews-dir", default="/app/output/previews")
-    ap.add_argument("--profile", default="/app/work/case_profile.json")
-    ap.add_argument("--spec", default="/app/work/deck_spec.json")
-    ap.add_argument("--diff-log", default="/app/work/diff_log.json")
-    ap.add_argument("--out", default="/app/work/audit_report.json")
-    ap.add_argument("--dpi", type=int, default=150)
-    ap.add_argument("--skip-render", action="store_true")
-    ap.add_argument("--allow-powerpoint-com", action="store_true")
-    args = ap.parse_args()
+    parser = argparse.ArgumentParser(description="Advisory OOXML audit and real PDF/PNG preview rendering.")
+    parser.add_argument("--pptx", default="/app/output/presentation.pptx", help="Path to generated/edited PPTX.")
+    parser.add_argument("--pdf-out", default="/app/output/presentation.pdf", help="Path to exported PDF.")
+    parser.add_argument("--previews-dir", default="/app/output/previews", help="Directory for slide-XX.png previews.")
+    parser.add_argument("--profile", default="/app/work/case_profile.json", help="Path to case_profile.json.")
+    parser.add_argument("--spec", default="/app/work/deck_spec.json", help="Path to deck_spec.json.")
+    parser.add_argument("--diff-log", default="/app/work/diff_log.json", help="Path to diff_log.json.")
+    parser.add_argument("--out", default="/app/work/audit_report.json", help="Output audit report JSON path.")
+    parser.add_argument("--dpi", type=int, default=150, help="PNG render DPI.")
+    parser.add_argument("--skip-render", action="store_true", help="Skip PDF/PNG rendering and run OOXML audit only.")
+    parser.add_argument(
+        "--allow-powerpoint-com",
+        action="store_true",
+        help="Allow Windows Microsoft PowerPoint COM fallback when LibreOffice is absent.",
+    )
+    args = parser.parse_args()
 
-    pptx_path, out_path = Path(args.pptx), Path(args.out)
+    pptx_path = Path(args.pptx)
+    if not pptx_path.exists():
+        print(f"[render_and_audit] ERROR: PPTX not found: {pptx_path}", file=sys.stderr)
+        return 2
+
     profile = read_json(Path(args.profile)) if Path(args.profile).exists() else {}
     spec = read_json(Path(args.spec)) if Path(args.spec).exists() else {}
     diff_log = read_json(Path(args.diff_log)) if Path(args.diff_log).exists() else {}
 
-    def _empty_audit(err_type: str, err_msg: str) -> dict[str, Any]:
-        return {
-            "zip_xml_integrity": {"ok": False, "xml_errors": [err_msg]}, "slide_count": 0,
-            "target_slide_count": (profile.get("constraints") or {}).get("target_slide_count"),
-            "slide_count_match": False, "master_preserved": False, "template_dimensions_match": False,
-            "native_charts_audit": {}, "counters": {}, "used_fonts": [], "missing_system_fonts": [],
-            "issues": [{"slide_number": 0, "type": err_type, "severity": "warning", "message": err_msg}],
-        }
+    try:
+        ooxml_audit = run_ooxml_audit(pptx_path, profile, spec, diff_log)
+    except Exception as exc:
+        print(f"[render_and_audit] ERROR: Failed to parse PPTX: {exc}", file=sys.stderr)
+        return 2
 
-    if not pptx_path.exists():
-        ooxml_audit = _empty_audit("missing_pptx", f"PPTX not found: {pptx_path}")
-    else:
-        try:
-            ooxml_audit = run_ooxml_audit(pptx_path, profile, spec, diff_log)
-        except Exception as exc:
-            ooxml_audit = _empty_audit("pptx_parse_error", f"Failed to parse PPTX: {exc}")
-
-    ex: dict[str, Any] = {
-        "pdf_path": None, "pdf_exists": False, "pdf_pages": 0, "preview_pngs": [],
+    pdf_out = Path(args.pdf_out)
+    previews_dir = Path(args.previews_dir)
+    export_info: dict[str, Any] = {
+        "pdf_path": None,
+        "pdf_exists": False,
+        "pdf_pages": 0,
+        "preview_pngs": [],
         "renderer_backend": "skipped" if args.skip_render else "unavailable",
-        "png_backend": "skipped" if args.skip_render else "unavailable", "render_error": None, "render_alerts": [],
+        "png_backend": "skipped" if args.skip_render else "unavailable",
+        "render_error": None,
+        "render_alerts": [],
     }
-    if not args.skip_render and ooxml_audit.get("slide_count", 0) > 0:
-        pdf_out = Path(args.pdf_out)
-        ok, info = export_pdf_via_libreoffice(pptx_path, pdf_out)
-        if not ok and args.allow_powerpoint_com:
-            ok_w, w_info = export_pdf_via_powerpoint_com(pptx_path, pdf_out)
-            ok, info = (True, w_info) if ok_w else (False, f"{info}; {w_info}")
-        if ok:
-            pngs, pcnt, pback = render_pdf_to_pngs(pdf_out, Path(args.previews_dir), args.dpi)
-            ex.update({"pdf_path": pdf_out.as_posix(), "pdf_exists": True, "renderer_backend": info, "preview_pngs": pngs, "pdf_pages": pcnt, "png_backend": pback, "render_alerts": inspect_png_blankness(pngs)})
-            if pcnt and pcnt != ooxml_audit["slide_count"]:
-                _issue(ex["render_alerts"], 0, "pdf_page_count_mismatch", f"PDF pages ({pcnt}) != PPTX slides ({ooxml_audit['slide_count']}).")
-        else:
-            ex["render_error"] = info
 
-    warn_n = sum(1 for i in ooxml_audit["issues"] if i.get("severity") in ("warning", "error"))
+    if not args.skip_render:
+        ok, backend_or_err = export_pdf_via_libreoffice(pptx_path, pdf_out)
+        if not ok and args.allow_powerpoint_com:
+            ok_win, win_info = export_pdf_via_powerpoint_com(pptx_path, pdf_out)
+            if ok_win:
+                ok, backend_or_err = True, win_info
+            else:
+                backend_or_err = f"{backend_or_err}; {win_info}"
+
+        if ok:
+            export_info["pdf_path"] = pdf_out.as_posix()
+            export_info["pdf_exists"] = True
+            export_info["renderer_backend"] = backend_or_err
+            pngs, page_count, png_backend = render_pdf_to_pngs(pdf_out, previews_dir, dpi=args.dpi)
+            export_info["preview_pngs"] = pngs
+            export_info["pdf_pages"] = page_count
+            export_info["png_backend"] = png_backend
+            export_info["render_alerts"] = inspect_png_blankness(pngs)
+            if page_count and page_count != ooxml_audit["slide_count"]:
+                export_info["render_alerts"].append(
+                    {
+                        "slide_number": 0,
+                        "type": "pdf_page_count_mismatch",
+                        "severity": "warning",
+                        "message": f"Exported PDF has {page_count} pages while PPTX has {ooxml_audit['slide_count']} slides.",
+                    }
+                )
+        else:
+            export_info["render_error"] = backend_or_err
+
+    warning_count = sum(1 for i in ooxml_audit["issues"] if i.get("severity") in ("warning", "error"))
     report = {
-        "pptx_path": pptx_path.as_posix(), "ooxml_audit": ooxml_audit, "export": ex,
-        "advisory_summary": {"total_issues": len(ooxml_audit["issues"]) + len(ex["render_alerts"]), "warning_count": warn_n, "export_ready": bool(ex["pdf_exists"] and len(ex["preview_pngs"]) == ooxml_audit["slide_count"])},
+        "pptx_path": pptx_path.as_posix(),
+        "ooxml_audit": ooxml_audit,
+        "export": export_info,
+        "advisory_summary": {
+            "total_issues": len(ooxml_audit["issues"]) + len(export_info["render_alerts"]),
+            "warning_count": warning_count,
+            "export_ready": bool(export_info["pdf_exists"] and len(export_info["preview_pngs"]) == ooxml_audit["slide_count"]),
+        },
     }
+
+    out_path = Path(args.out)
     atomic_write_json(out_path, report)
     atomic_write_text(out_path.parent / "audit_summary.md", render_audit_summary_md(report))
-    nca = ooxml_audit.get("native_charts_audit") or {}
-    print(f"[render_and_audit] slides={ooxml_audit['slide_count']} warnings={warn_n} charts={nca.get('output_chart_count', 0)}(unmigrated={nca.get('unmigrated_count', 0)}) pdf={ex['pdf_exists']}({ex['renderer_backend']}) pngs={len(ex['preview_pngs'])} out={out_path.as_posix()}")
+
+    print(
+        f"[render_and_audit] slides={ooxml_audit['slide_count']} warnings={warning_count} "
+        f"pdf={export_info['pdf_exists']}({export_info['renderer_backend']}) "
+        f"pngs={len(export_info['preview_pngs'])} out={out_path.as_posix()}"
+    )
     return 0
 
 

@@ -6,15 +6,12 @@ Never fabricates missing numbers or placeholder figures; explicitly logs gaps.
 
 from __future__ import annotations
 
-import sys
-
-sys.dont_write_bytecode = True
-
 import argparse
 import csv
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +24,6 @@ from common import (
     has_python_pkg,
     read_json,
     read_text_safe,
-    scan_pptx_native_charts,
 )
 
 CAPTION_RE = re.compile(
@@ -341,7 +337,6 @@ def render_evidence_brief_md(index: dict[str, Any]) -> str:
         f"- **Sections**: {len(index['sections'])}",
         f"- **Tables**: {len(index['tables'])}",
         f"- **Figures**: {len(index['figures'])}",
-        f"- **Native OOXML Charts**: {len(index.get('native_charts') or [])}",
         f"- **Key numeric facts**: {len(index['key_facts'])}",
         f"- **Warnings/Exceptions**: {len(index['warnings'])}",
         "",
@@ -369,18 +364,6 @@ def render_evidence_brief_md(index: dict[str, Any]) -> str:
             lines.append(
                 f"- `{fig.get('figure_id')}` ({fig.get('status')}): path=`{fig.get('path') or fig.get('declared_path')}` "
                 f"| {dims} | bitmap_only={fig.get('is_bitmap_only_no_raw_table')} | caption={compact_text(fig.get('caption', ''), 120)}"
-            )
-
-    if index.get("native_charts"):
-        lines.extend(["", "## Native OOXML Charts (Preserve / Migrate Losslessly — Do NOT Rasterize)"])
-        for ch in index["native_charts"]:
-            wbs = ", ".join(
-                f"{w['part']}(readable={w.get('xlsx_readable')})" for w in (ch.get("embedded_workbooks") or [])
-            ) or "none"
-            lines.append(
-                f"- `{ch['chart_id']}` ({ch.get('source_pptx_rel')} Slide {ch['source_slide_index']}): "
-                f"`{ch['chart_part']}` types={ch.get('chart_types')} series={ch.get('series_count')} "
-                f"title=\"{ch.get('chart_title') or '-'}\" bbox={ch.get('bbox')} | workbooks={wbs}"
             )
 
     if index["captions"]:
@@ -412,7 +395,6 @@ def main() -> int:
     sections: list[dict[str, Any]] = []
     tables: list[dict[str, Any]] = []
     figures: list[dict[str, Any]] = []
-    native_charts: list[dict[str, Any]] = []
     captions: list[dict[str, Any]] = []
     key_facts: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -429,7 +411,6 @@ def main() -> int:
     img_exts = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp", ".svg"}
     tbl_counter = 0
     standalone_fig_counter = 0
-    native_chart_counter = 0
 
     for p in sorted(input_dir.rglob("*")):
         if not p.is_file():
@@ -437,26 +418,7 @@ def main() -> int:
         ext = p.suffix.lower()
         rel = p.relative_to(input_dir).as_posix()
 
-        if ext == ".pptx":
-            try:
-                found_charts = scan_pptx_native_charts(p)
-                for ch in found_charts:
-                    native_chart_counter += 1
-                    ch_rec = dict(ch)
-                    ch_rec["chart_id"] = f"NATIVE_CHART_{native_chart_counter:02d}"
-                    ch_rec["source_pptx"] = p.resolve().as_posix()
-                    ch_rec["source_pptx_rel"] = rel
-                    ch_rec["handling"] = "preserve_or_migrate_ooxml"
-                    native_charts.append(ch_rec)
-                    for wb in ch.get("embedded_workbooks") or []:
-                        if not wb.get("xlsx_readable", True):
-                            warnings.append(
-                                f"{rel} slide {ch['source_slide_index']} chart {ch['chart_part']} "
-                                f"has unreadable embedded workbook {wb.get('part')}."
-                            )
-            except Exception as exc:
-                warnings.append(f"Failed to scan native charts in {rel}: {exc}")
-        elif ext == ".pdf":
+        if ext == ".pdf":
             res = extract_from_pdf(p, fig_out_dir)
             sections.extend(res["sections"])
             figures.extend(res["figures"])
@@ -518,7 +480,6 @@ def main() -> int:
         "sections": sections,
         "tables": tables,
         "figures": figures,
-        "native_charts": native_charts,
         "captions": captions,
         "key_facts": key_facts[:120],
         "warnings": warnings,
@@ -529,7 +490,7 @@ def main() -> int:
 
     print(
         f"[extract_assets] sections={len(sections)} tables={len(tables)} "
-        f"figures={len(figures)} native_charts={len(native_charts)} facts={len(key_facts)} warnings={len(warnings)} "
+        f"figures={len(figures)} facts={len(key_facts)} warnings={len(warnings)} "
         f"out={out_json.as_posix()}"
     )
     return 0

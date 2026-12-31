@@ -8,7 +8,11 @@
     "compliance_checks",
     "exceptions"
   ],
-  "valid_statuses": ["completed", "partial", "failed"],
+  "valid_statuses": [
+    "completed",
+    "partial",
+    "failed"
+  ],
   "expected_output_paths": {
     "editable_pptx": "/app/output/presentation.pptx",
     "export_pdf": "/app/output/presentation.pdf",
@@ -20,36 +24,34 @@
   },
   "field_guidance": {
     "case_id": "Exact string from /input/case.json.",
-    "status": "completed when native editable PPTX + real PDF/PNG previews satisfy core goals; partial if renderer/optional asset missing; failed if no usable PPTX.",
+    "status": "completed only when native editable PPTX and rendered PDF/PNG previews exist and satisfy core task goals; partial when renderer or optional assets are missing or constraints are only partially met; failed if no usable PPTX was produced.",
     "editable_source": {
-      "path": "Actual path to output .pptx",
+      "path": "Actual path to generated/edited .pptx",
       "mode": "generate | edit | adapt",
-      "template_used": "Template path or null",
-      "starting_deck_used": "Starting deck path or null",
-      "slide_count": "Integer slide count",
+      "template_used": "Actual template path or null",
+      "starting_deck_used": "Actual starting deck path or null",
+      "slide_count": "Integer count of slides in output PPTX",
       "master_preserved": "Boolean",
-      "snapshots": "Pre-edit snapshot paths for rollback",
+      "snapshots": "List of pre-edit snapshot paths for rollback",
       "companion_files": "Paths to evidence_map.md, change_log.md, speaker_notes.md"
     },
     "export_artifact": {
-      "pdf_path": "Rendered PDF path or null",
+      "pdf_path": "Path to rendered PDF or null if renderer unavailable",
       "pdf_exists": "Boolean",
-      "pdf_pages": "Integer PDF page count",
-      "preview_pngs": "Ordered slide PNG paths",
+      "pdf_pages": "Integer count of pages in PDF",
+      "preview_pngs": "Ordered list of rendered slide PNG paths",
       "renderer_backend": "libreoffice | powerpoint_com | unavailable"
     },
-    "content_map": "Per-slide list with slide_number, slide_id, action, narrative_role, title, claim, duration_seconds, figure_refs, table_refs, chart_refs, speaker_notes_present, evidence_refs, edit_reason.",
+    "content_map": "Ordered list of per-slide objects with slide_number, slide_id, action, narrative_role, title, claim, duration_seconds, figure_refs, table_refs, speaker_notes_present, evidence_refs, and edit_reason.",
     "compliance_checks": {
       "slide_count_match": "Boolean or null",
       "template_inheritance": "Boolean",
-      "zip_xml_integrity": "Boolean",
       "non_destructive_edit": "Boolean or null",
-      "native_charts": "Source vs output native OOXML chart counts, unmigrated_count, and embedded .xlsx readability",
-      "geometry_audit": "Counts of out_of_bounds, overlaps, estimated_overflows, empty_placeholders, unresolved_tokens, image_distortions, wcag_low_contrast, master_decoration_occlusion, notes_body_redundancy, unmigrated_native_charts",
-      "font_audit": "Used fonts vs available system fonts",
-      "evidence_coverage": "Cited content slides / total content slides",
+      "geometry_audit": "Summary counts of out-of-bounds, overlaps, estimated overflows, empty placeholders, unresolved tokens, image distortions",
+      "font_audit": "Used fonts vs available system fonts and substitution warnings",
+      "evidence_coverage": "Slides with verified source citations / total content slides",
       "export_verified": "Boolean"
     },
-    "exceptions": "Honest list of missing figures/charts, bitmap-only limits, slot fallbacks, font substitution risks, or renderer gaps."
+    "exceptions": "List of structured honest exception objects documenting missing figures, bitmap-only figures, slot fallbacks, font substitution risks, or renderer limitations."
   }
 }

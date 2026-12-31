@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
 """Step 3: Build, non-destructively edit, or adapt native editable PPTX presentations
-while preserving slide masters, layouts, aspect ratios, native OOXML charts (+ embedded
-.xlsx), dark/light contrast, pre-edit snapshots, and slide-by-slide diff logs.
+from a declarative deck_spec.json while preserving slide masters, layouts, aspect ratios,
+pre-edit rollback snapshots, and slide-by-slide diff logs.
 """
 
 from __future__ import annotations
 
+import argparse
+import datetime
+import shutil
 import sys
-
-sys.dont_write_bytecode = True
-
-import argparse, copy, datetime, os, posixpath, re, shutil, tempfile, zipfile
 from pathlib import Path
 from typing import Any
 
-from lxml import etree as LET
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE, PP_PLACEHOLDER
@@ -22,31 +20,33 @@ from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Inches, Pt
 
 from common import (
-    CHART_GRAPHIC_URI, CHART_REL_TYPE, NS_A, NS_C, NS_CT, NS_P, NS_R, NS_REL,
-    atomic_write_json, check_embedded_xlsx, classify_bg_polarity, compact_text,
-    detect_decorative_zones, emu_to_in, ensure_dir, estimate_text_height_pt,
-    extract_theme_color_map, get_ordered_slide_parts, has_python_pkg, in_to_emu,
-    local_tag, read_json, rels_path_for, resolve_default_text_rgb, resolve_rel_target,
-    resolve_slide_or_layout_bg_rgb, scan_pptx_native_charts, sha256_file, wcag_contrast_ratio,
+    atomic_write_json,
+    compact_text,
+    emu_to_in,
+    ensure_dir,
+    estimate_text_height_pt,
+    has_python_pkg,
+    in_to_emu,
+    read_json,
+    sha256_file,
 )
 
-CHROME_PH = {PP_PLACEHOLDER.DATE, PP_PLACEHOLDER.FOOTER, PP_PLACEHOLDER.SLIDE_NUMBER, PP_PLACEHOLDER.HEADER}
-TITLE_PH = {PP_PLACEHOLDER.TITLE, PP_PLACEHOLDER.CENTER_TITLE}
-CONTENT_PH = {PP_PLACEHOLDER.BODY, PP_PLACEHOLDER.OBJECT}
-DEFAULT_CT = {
-    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "xlsm": "application/vnd.ms-excel.sheet.macroEnabled.12",
-    "xls": "application/vnd.ms-excel",
-    "rels": "application/vnd.openxmlformats-package.relationships+xml",
-    "xml": "application/xml", "png": "image/png", "jpeg": "image/jpeg", "jpg": "image/jpeg",
+CHROME_PLACEHOLDER_TYPES = {
+    PP_PLACEHOLDER.DATE,
+    PP_PLACEHOLDER.FOOTER,
+    PP_PLACEHOLDER.SLIDE_NUMBER,
+    PP_PLACEHOLDER.HEADER,
 }
 
+TITLE_PLACEHOLDER_TYPES = {
+    PP_PLACEHOLDER.TITLE,
+    PP_PLACEHOLDER.CENTER_TITLE,
+}
 
-def _exc(category: str, severity: str, slide_id: str, message: str, mitigation: str = "") -> dict[str, str]:
-    d = {"category": category, "severity": severity, "slide_id": slide_id, "message": message}
-    if mitigation:
-        d["mitigation"] = mitigation
-    return d
+CONTENT_PLACEHOLDER_TYPES = {
+    PP_PLACEHOLDER.BODY,
+    PP_PLACEHOLDER.OBJECT,
+}
 
 
 def parse_hex_color(hex_str: str | None, fallback: tuple[int, int, int]) -> RGBColor:
@@ -60,17 +60,30 @@ def parse_hex_color(hex_str: str | None, fallback: tuple[int, int, int]) -> RGBC
     return RGBColor(*fallback)
 
 
-def clear_all_slides(prs: Presentation) -> None:
+def remove_slide_by_index(prs: Presentation, zero_based_idx: int) -> None:
     sld_id_lst = prs.slides._sldIdLst
-    for idx in range(len(sld_id_lst) - 1, -1, -1):
-        sld_id = sld_id_lst[idx]
-        prs.part.drop_rel(sld_id.rId)
-        sld_id_lst.remove(sld_id)
+    sld_ids = list(sld_id_lst)
+    if zero_based_idx < 0 or zero_based_idx >= len(sld_ids):
+        return
+    sld_id = sld_ids[zero_based_idx]
+    r_id = sld_id.rId
+    prs.part.drop_rel(r_id)
+    sld_id_lst.remove(sld_id)
 
 
-def capture_slide_snapshot(slide: Any, slide_number: int, charts_on_slide: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    title_txt, texts, shapes_map = "", [], {}
-    image_count = table_count = chart_count = 0
+def clear_all_slides(prs: Presentation) -> int:
+    count = len(prs.slides)
+    for idx in range(count - 1, -1, -1):
+        remove_slide_by_index(prs, idx)
+    return count
+
+
+def capture_slide_snapshot(slide: Any, slide_number: int) -> dict[str, Any]:
+    title_txt = ""
+    texts: list[str] = []
+    shapes_map: dict[str, str] = {}
+    image_count = 0
+    table_count = 0
     for sh in slide.shapes:
         if sh.has_text_frame:
             t = sh.text_frame.text.strip()
@@ -83,163 +96,212 @@ def capture_slide_snapshot(slide: Any, slide_number: int, charts_on_slide: list[
             image_count += 1
         if sh.has_table:
             table_count += 1
-        if sh.has_chart:
-            chart_count += 1
-    notes = slide.notes_slide.notes_text_frame.text.strip() if (slide.has_notes_slide and slide.notes_slide.notes_text_frame) else ""
+    notes = ""
+    if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
+        notes = slide.notes_slide.notes_text_frame.text.strip()
     return {
-        "slide_number": slide_number, "layout_name": slide.slide_layout.name, "title": title_txt,
-        "text_preview": compact_text(" | ".join(texts), 300), "image_count": image_count,
-        "table_count": table_count, "chart_count": chart_count,
-        "chart_parts": [c.get("chart_part") for c in (charts_on_slide or []) if c.get("chart_part")],
-        "speaker_notes_preview": compact_text(notes, 200), "shapes": shapes_map,
+        "slide_number": slide_number,
+        "layout_name": slide.slide_layout.name,
+        "title": title_txt,
+        "text_preview": compact_text(" | ".join(texts), 300),
+        "image_count": image_count,
+        "table_count": table_count,
+        "speaker_notes_preview": compact_text(notes, 200),
+        "shapes": shapes_map,
     }
 
 
-def get_slide_visual_ctx(slide: Any, theme_rgb_map: dict[str, tuple[int, int, int]], slide_w: float, slide_h: float) -> dict[str, Any]:
-    bg_rgb = resolve_slide_or_layout_bg_rgb(slide, theme_rgb_map)
-    polarity = classify_bg_polarity(bg_rgb)
-    need_fg = wcag_contrast_ratio(resolve_default_text_rgb(slide, theme_rgb_map), bg_rgb) < 4.5
-    deco_zones, safe_box = detect_decorative_zones(slide.slide_layout, slide_w, slide_h)
-    dark = polarity == "dark"
-    return {
-        "bg_rgb": bg_rgb, "bg_polarity": polarity, "need_fg_override": need_fg,
-        "fg_rgb": RGBColor(244, 247, 252) if dark else RGBColor(24, 34, 48),
-        "caption_rgb": RGBColor(203, 213, 225) if dark else RGBColor(71, 85, 105),
-        "callout_bg": RGBColor(30, 41, 59) if dark else RGBColor(238, 244, 252),
-        "callout_fg": RGBColor(248, 250, 252) if dark else RGBColor(24, 42, 68),
-        "callout_border": RGBColor(96, 165, 250) if dark else None,
-        "deco_zones": deco_zones, "safe_box": safe_box,
-    }
-
-
-def choose_layout(prs: Presentation, slide_spec: dict[str, Any], has_native_chart: bool = False) -> Any:
+def choose_layout(prs: Presentation, slide_spec: dict[str, Any]) -> Any:
     layouts = prs.slide_layouts
     if not layouts:
         raise RuntimeError("Template presentation has no slide layouts.")
+
     lay_idx = slide_spec.get("layout_index")
     if isinstance(lay_idx, int) and 0 <= lay_idx < len(layouts):
         return layouts[lay_idx]
+
     lay_name = str(slide_spec.get("layout_name") or "").strip().lower()
     if lay_name:
-        for exact in (True, False):
-            for lay in layouts:
-                nm = lay.name.strip().lower()
-                if (nm == lay_name) if exact else (lay_name in nm):
-                    return lay
+        for lay in layouts:
+            if lay.name.strip().lower() == lay_name:
+                return lay
+        for lay in layouts:
+            if lay_name in lay.name.strip().lower():
+                return lay
+
     role = str(slide_spec.get("narrative_role") or "").lower()
-    has_two = bool(slide_spec.get("right_bullets")) or (
-        bool(slide_spec.get("bullets")) and bool(slide_spec.get("figure") or slide_spec.get("table") or has_native_chart)
+    has_two_cols = bool(slide_spec.get("right_bullets")) or (
+        bool(slide_spec.get("bullets")) and bool(slide_spec.get("figure") or slide_spec.get("table"))
     )
+
     if role in ("title", "cover", "closing", "ending"):
         for lay in layouts:
-            if any(k in lay.name.lower() for k in ("title slide", "cover", "封面")):
+            if "title slide" in lay.name.lower() or "cover" in lay.name.lower() or "封面" in lay.name:
                 return lay
         return layouts[0]
+
     if role in ("section", "divider"):
         for lay in layouts:
-            if any(k in lay.name.lower() for k in ("section", "过渡", "章节")):
+            if "section" in lay.name.lower() or "过渡" in lay.name or "章节" in lay.name:
                 return lay
-    if has_two:
+
+    if has_two_cols:
         for lay in layouts:
-            if any(k in lay.name.lower() for k in ("two", "comparison", "两栏", "对比")) or sum(
-                1 for p in lay.placeholders if p.placeholder_format.type in CONTENT_PH
-            ) >= 2:
+            nm = lay.name.lower()
+            if "two" in nm or "comparison" in nm or "两栏" in nm or "对比" in nm:
                 return lay
+            body_phs = [p for p in lay.placeholders if p.placeholder_format.type in CONTENT_PLACEHOLDER_TYPES]
+            if len(body_phs) >= 2:
+                return lay
+
+    # Default to a content layout with title + body placeholder
     for lay in layouts:
-        if any(k in lay.name.lower() for k in ("title and content", "content", "内容")):
+        nm = lay.name.lower()
+        if "title and content" in nm or "content" in nm or "内容" in nm:
             return lay
     for lay in layouts:
         phs = list(lay.placeholders)
-        if any(p.placeholder_format.type in TITLE_PH for p in phs) and any(p.placeholder_format.type in CONTENT_PH for p in phs):
+        has_title = any(p.placeholder_format.type in TITLE_PLACEHOLDER_TYPES for p in phs)
+        has_body = any(p.placeholder_format.type in CONTENT_PLACEHOLDER_TYPES for p in phs)
+        if has_title and has_body:
             return lay
     return layouts[min(1, len(layouts) - 1)]
 
 
 def normalize_bullet_item(item: Any) -> tuple[str, str, int]:
     if isinstance(item, dict):
-        return (str(item.get("bold_prefix") or "").strip(), str(item.get("text") or "").strip(), int(item.get("level") or 0))
+        return (
+            str(item.get("bold_prefix") or "").strip(),
+            str(item.get("text") or "").strip(),
+            int(item.get("level") or 0),
+        )
     return ("", str(item or "").strip(), 0)
 
 
 def choose_fitted_font_pt(
-    items: list[tuple[str, str, int]], box_w: float, box_h: float, pref_pt: float, min_pt: float, sp_after: float = 5.0
+    items: list[tuple[str, str, int]],
+    box_w_in: float,
+    box_h_in: float,
+    preferred_pt: float,
+    min_pt: float,
+    space_after_pt: float = 5.0,
 ) -> tuple[float, bool]:
-    avail_h = max(18.0, box_h * 72.0)
-    pt = pref_pt
+    avail_h_pt = max(18.0, box_h_in * 72.0)
+    pt = preferred_pt
     while pt >= min_pt:
-        paras = [((f"{bp} {txt}" if bp else txt), max(min_pt, pt - lvl * 1.5), sp_after) for bp, txt, lvl in items]
-        if estimate_text_height_pt(paras, box_w)[0] <= avail_h * 0.96:
+        paras = [((f"{bp} {txt}" if bp else txt), max(min_pt, pt - lvl * 1.5), space_after_pt) for bp, txt, lvl in items]
+        est_h, _ = estimate_text_height_pt(paras, box_w_in)
+        if est_h <= avail_h_pt * 0.96:
             return pt, False
         pt = round(pt - 1.0, 1)
     return min_pt, True
 
 
-def capture_existing_text_style(tf: Any) -> dict[str, Any]:
+def capture_existing_text_style(text_frame: Any) -> dict[str, Any]:
     style: dict[str, Any] = {"font_name": None, "font_size_pt": None, "color_rgb": None}
-    for para in tf.paragraphs:
-        for obj in [para, *para.runs]:
-            f = obj.font
-            if not f:
-                continue
-            if not style["font_name"] and f.name:
-                style["font_name"] = f.name
-            if not style["font_size_pt"] and f.size:
-                style["font_size_pt"] = round(f.size.pt, 1)
+    for para in text_frame.paragraphs:
+        if para.font:
+            if not style["font_name"] and para.font.name:
+                style["font_name"] = para.font.name
+            if not style["font_size_pt"] and para.font.size:
+                style["font_size_pt"] = round(para.font.size.pt, 1)
             try:
-                if not style["color_rgb"] and f.color and f.color.rgb:
-                    style["color_rgb"] = f.color.rgb
+                if not style["color_rgb"] and para.font.color and para.font.color.rgb:
+                    style["color_rgb"] = para.font.color.rgb
             except Exception:
                 pass
+        for run in para.runs:
+            if run.font:
+                if not style["font_name"] and run.font.name:
+                    style["font_name"] = run.font.name
+                if not style["font_size_pt"] and run.font.size:
+                    style["font_size_pt"] = round(run.font.size.pt, 1)
+                try:
+                    if not style["color_rgb"] and run.font.color and run.font.color.rgb:
+                        style["color_rgb"] = run.font.color.rgb
+                except Exception:
+                    pass
     return style
 
 
 def write_bullets_to_frame(
-    tf: Any, raw_bullets: list[Any], box_w: float, box_h: float, preferred_pt: float = 16.0, min_pt: float = 12.0,
-    preserve_style: dict[str, Any] | None = None, space_after_pt: float = 6.0, fallback_rgb: RGBColor | None = None,
+    text_frame: Any,
+    raw_bullets: list[Any],
+    box_w_in: float,
+    box_h_in: float,
+    preferred_pt: float = 16.0,
+    min_pt: float = 12.0,
+    preserve_style: dict[str, Any] | None = None,
+    space_after_pt: float = 6.0,
 ) -> dict[str, Any]:
-    items = [it for it in (normalize_bullet_item(b) for b in raw_bullets) if it[0] or it[1]]
+    items = [normalize_bullet_item(b) for b in raw_bullets]
+    items = [it for it in items if it[0] or it[1]]
     if not items:
         return {"written": 0, "font_pt": preferred_pt, "tight_fit": False}
-    st = preserve_style or {}
-    chosen_pt, tight = choose_fitted_font_pt(items, box_w, box_h, st.get("font_size_pt") or preferred_pt, min_pt, space_after_pt)
-    tf.clear()
-    tf.word_wrap = True
-    fname, crgb = st.get("font_name"), st.get("color_rgb") or fallback_rgb
-    for idx, (bp, txt, lvl) in enumerate(items):
-        p = tf.paragraphs[0] if idx == 0 else tf.add_paragraph()
-        p.level, p.space_after = max(0, min(3, lvl)), Pt(space_after_pt)
-        lpt = max(min_pt, chosen_pt - lvl * 1.5)
-        for is_bold, seg in ((True, bp + (" " if (txt and not bp.endswith(("：", " "))) else "")) if bp else (False, ""), (False, txt)):
-            if not seg:
-                continue
-            r = p.add_run()
-            r.text, r.font.size = seg, Pt(lpt)
-            if is_bold:
-                r.font.bold = True
-            if fname:
-                r.font.name = fname
-            if crgb:
-                r.font.color.rgb = crgb
+
+    base_pref = (preserve_style or {}).get("font_size_pt") or preferred_pt
+    chosen_pt, tight = choose_fitted_font_pt(items, box_w_in, box_h_in, base_pref, min_pt, space_after_pt)
+
+    text_frame.clear()
+    text_frame.word_wrap = True
+    font_name = (preserve_style or {}).get("font_name")
+    color_rgb = (preserve_style or {}).get("color_rgb")
+
+    for idx, (bold_prefix, txt, level) in enumerate(items):
+        p = text_frame.paragraphs[0] if idx == 0 else text_frame.add_paragraph()
+        p.level = max(0, min(3, level))
+        p.space_after = Pt(space_after_pt)
+        lvl_pt = max(min_pt, chosen_pt - level * 1.5)
+
+        if bold_prefix:
+            r1 = p.add_run()
+            need_space = bool(txt) and not bold_prefix.endswith(("：", " "))
+            r1.text = bold_prefix + (" " if need_space else "")
+            r1.font.bold = True
+            r1.font.size = Pt(lvl_pt)
+            if font_name:
+                r1.font.name = font_name
+            if color_rgb:
+                r1.font.color.rgb = color_rgb
+
+        if txt:
+            r2 = p.add_run()
+            r2.text = txt
+            r2.font.size = Pt(lvl_pt)
+            if font_name:
+                r2.font.name = font_name
+            if color_rgb:
+                r2.font.color.rgb = color_rgb
+
     return {"written": len(items), "font_pt": chosen_pt, "tight_fit": tight}
 
 
 def write_single_text(
-    tf: Any, text: str, box_w: float, box_h: float, preferred_pt: float, min_pt: float,
-    bold: bool = False, preserve_style: dict[str, Any] | None = None, fallback_rgb: RGBColor | None = None,
+    text_frame: Any,
+    text: str,
+    box_w_in: float,
+    box_h_in: float,
+    preferred_pt: float,
+    min_pt: float,
+    bold: bool = False,
+    preserve_style: dict[str, Any] | None = None,
 ) -> bool:
-    st = preserve_style or {}
-    chosen_pt, tight = choose_fitted_font_pt([("", text, 0)], box_w, box_h, st.get("font_size_pt") or preferred_pt, min_pt, 2.0)
-    tf.clear()
-    tf.word_wrap = True
-    r = tf.paragraphs[0].add_run()
-    r.text, r.font.size = text, Pt(chosen_pt)
+    base_pref = (preserve_style or {}).get("font_size_pt") or preferred_pt
+    chosen_pt, tight = choose_fitted_font_pt([("", text, 0)], box_w_in, box_h_in, base_pref, min_pt, 2.0)
+    text_frame.clear()
+    text_frame.word_wrap = True
+    p = text_frame.paragraphs[0]
+    r = p.add_run()
+    r.text = text
+    r.font.size = Pt(chosen_pt)
     if bold:
         r.font.bold = True
-    if st.get("font_name"):
-        r.font.name = st["font_name"]
-    crgb = st.get("color_rgb") or fallback_rgb
-    if crgb:
-        r.font.color.rgb = crgb
+    font_name = (preserve_style or {}).get("font_name")
+    color_rgb = (preserve_style or {}).get("color_rgb")
+    if font_name:
+        r.font.name = font_name
+    if color_rgb:
+        r.font.color.rgb = color_rgb
     return tight
 
 
@@ -248,31 +310,34 @@ def get_image_size_px(img_path: Path) -> tuple[int, int] | None:
         return None
     try:
         from PIL import Image
+
         with Image.open(img_path) as im:
             return im.size
     except Exception:
         return None
 
 
-def add_caption_box(slide: Any, caption: str, left: float, top: float, width: float, height: float, cap_rgb: RGBColor) -> None:
-    tf = slide.shapes.add_textbox(Inches(left), Inches(top), Inches(width), Inches(height)).text_frame
-    tf.word_wrap = True
-    tf.margin_left = tf.margin_right = Inches(0.04)
-    tf.margin_top = tf.margin_bottom = Inches(0.02)
-    p = tf.paragraphs[0]
-    p.alignment = PP_ALIGN.CENTER
-    r = p.add_run()
-    r.text, r.font.size, r.font.italic, r.font.color.rgb = caption, Pt(10.5), True, cap_rgb
-
-
 def insert_figure_in_box(
-    slide: Any, fig_spec: dict[str, Any], box_in: list[float], exceptions: list[dict[str, Any]],
-    slide_id: str, search_roots: list[Path], cap_rgb: RGBColor,
+    slide: Any,
+    fig_spec: dict[str, Any],
+    box_in: list[float],
+    exceptions: list[dict[str, Any]],
+    slide_id: str,
+    search_roots: list[Path],
 ) -> bool:
     raw_path = str(fig_spec.get("path") or "").strip()
     if not raw_path:
-        exceptions.append(_exc("missing_figure", "warning", slide_id, f"Slide {slide_id} figure lacks path; skipped.", "Documented in exceptions."))
+        exceptions.append(
+            {
+                "category": "missing_figure",
+                "severity": "warning",
+                "slide_id": slide_id,
+                "message": f"Slide {slide_id} declared a figure without a file path; skipped instead of fabricating a placeholder.",
+                "mitigation": "Documented in exceptions and speaker notes.",
+            }
+        )
         return False
+
     img_path = Path(raw_path)
     if not img_path.exists():
         for root in search_roots:
@@ -281,553 +346,574 @@ def insert_figure_in_box(
                 img_path = cand
                 break
     if not img_path.exists():
-        exceptions.append(_exc("missing_figure", "warning", slide_id, f"Figure not found: {raw_path}; skipped without placeholder.", "Verify path."))
+        exceptions.append(
+            {
+                "category": "missing_figure",
+                "severity": "warning",
+                "slide_id": slide_id,
+                "message": f"Figure file not found: {raw_path}; skipped without fabricating placeholder.",
+                "mitigation": "Verify path against evidence_index.json.",
+            }
+        )
         return False
+
     left, top, width, height = box_in
     caption = str(fig_spec.get("caption") or "").strip()
-    cap_h = 0.52 if caption else 0.0
-    zone_h = max(0.8, height - cap_h - (0.08 if caption else 0.0))
+    cap_h = 0.58 if caption else 0.0
+    img_zone_h = max(0.8, height - cap_h - (0.08 if caption else 0.0))
+
     px = get_image_size_px(img_path)
     if px and px[0] > 0 and px[1] > 0:
-        ar = px[0] / px[1]
-        dw, dh = (width, width / ar) if ar > (width / zone_h) else (zone_h * ar, zone_h)
-        dl, dt = left + (width - dw) / 2.0, top + (zone_h - dh) / 2.0
-        slide.shapes.add_picture(str(img_path), Inches(dl), Inches(dt), width=Inches(dw), height=Inches(dh))
-        cap_top = dt + dh + 0.05
+        img_ar = px[0] / px[1]
+        box_ar = width / img_zone_h
+        if img_ar > box_ar:
+            disp_w = width
+            disp_h = width / img_ar
+        else:
+            disp_h = img_zone_h
+            disp_w = img_zone_h * img_ar
+        disp_l = left + (width - disp_w) / 2.0
+        disp_t = top + (img_zone_h - disp_h) / 2.0
+        slide.shapes.add_picture(
+            str(img_path),
+            Inches(disp_l),
+            Inches(disp_t),
+            width=Inches(disp_w),
+            height=Inches(disp_h),
+        )
+        cap_top = disp_t + disp_h + 0.06
     else:
         pic = slide.shapes.add_picture(str(img_path), Inches(left), Inches(top), width=Inches(width))
-        if emu_to_in(pic.height) > zone_h:
-            scale = zone_h / emu_to_in(pic.height)
-            pic.height, pic.width = Inches(zone_h), Inches(emu_to_in(pic.width) * scale)
-        cap_top = top + emu_to_in(pic.height) + 0.05
+        if emu_to_in(pic.height) > img_zone_h:
+            scale = img_zone_h / emu_to_in(pic.height)
+            pic.height = Inches(img_zone_h)
+            pic.width = Inches(emu_to_in(pic.width) * scale)
+        cap_top = top + emu_to_in(pic.height) + 0.06
+
     if caption:
-        add_caption_box(slide, caption, left, cap_top, width, cap_h, cap_rgb)
+        tb = slide.shapes.add_textbox(Inches(left), Inches(cap_top), Inches(width), Inches(cap_h))
+        tf = tb.text_frame
+        tf.word_wrap = True
+        tf.margin_left = Inches(0.04)
+        tf.margin_right = Inches(0.04)
+        tf.margin_top = Inches(0.02)
+        tf.margin_bottom = Inches(0.02)
+        p = tf.paragraphs[0]
+        p.alignment = PP_ALIGN.CENTER
+        r = p.add_run()
+        r.text = caption
+        r.font.size = Pt(10.5)
+        r.font.italic = True
+        r.font.color.rgb = RGBColor(85, 95, 110)
+
     return True
 
 
-def insert_table_in_box(slide: Any, tbl_spec: dict[str, Any], box_in: list[float], accent_rgb: RGBColor, cap_rgb: RGBColor) -> bool:
+def insert_table_in_box(
+    slide: Any,
+    tbl_spec: dict[str, Any],
+    box_in: list[float],
+    accent_rgb: RGBColor,
+) -> bool:
     headers = [str(h) for h in tbl_spec.get("headers") or []]
     rows = [[str(c) for c in r] for r in tbl_spec.get("rows") or []]
+    if not headers and not rows:
+        return False
+
     n_cols = max(len(headers), max((len(r) for r in rows), default=0))
     if n_cols == 0:
         return False
-    all_rows = ([headers + [""] * (n_cols - len(headers))] if headers else []) + [r + [""] * (n_cols - len(r)) for r in rows]
+    all_rows: list[list[str]] = []
+    if headers:
+        all_rows.append(headers + [""] * (n_cols - len(headers)))
+    for r in rows:
+        all_rows.append(r + [""] * (n_cols - len(r)))
     n_rows = len(all_rows)
+
     left, top, width, height = box_in
     caption = str(tbl_spec.get("caption") or "").strip()
-    cap_h = 0.46 if caption else 0.0
-    row_h = min(0.56, max(0.35, max(1.2, height - cap_h - (0.12 if caption else 0.0)) / max(1, n_rows)))
-    tbl_h = round(row_h * n_rows, 3)
-    cell_pt = 12.0 if row_h >= 0.42 and n_cols <= 5 else (10.5 if row_h >= 0.36 else 9.5)
-    tbl = slide.shapes.add_table(n_rows, n_cols, Inches(left), Inches(top), Inches(width), Inches(tbl_h)).table
-    for ci in range(n_cols):
-        tbl.columns[ci].width = Inches(width / n_cols)
-    for ri in range(n_rows):
-        tbl.rows[ri].height = Inches(row_h)
-    hdr_rgb = accent_rgb if wcag_contrast_ratio((255, 255, 255), (accent_rgb[0], accent_rgb[1], accent_rgb[2])) >= 4.5 else RGBColor(25, 58, 96)
-    for ri, rvals in enumerate(all_rows):
-        is_hdr = bool(headers) and ri == 0
-        for ci, val in enumerate(rvals):
-            cell = tbl.cell(ri, ci)
+    cap_h = 0.48 if caption else 0.0
+    avail_tbl_h = max(1.2, height - cap_h - (0.14 if caption else 0.0))
+
+    # Explicit per-row height keeps PowerPoint/LibreOffice rendered height deterministic
+    row_h_in = min(0.58, max(0.36, avail_tbl_h / max(1, n_rows)))
+    actual_tbl_h = round(row_h_in * n_rows, 3)
+    cell_font_pt = 12.0 if row_h_in >= 0.42 and n_cols <= 5 else (10.5 if row_h_in >= 0.36 else 9.5)
+
+    shape = slide.shapes.add_table(n_rows, n_cols, Inches(left), Inches(top), Inches(width), Inches(actual_tbl_h))
+    tbl = shape.table
+    for c_idx in range(n_cols):
+        tbl.columns[c_idx].width = Inches(width / n_cols)
+    for r_idx in range(n_rows):
+        tbl.rows[r_idx].height = Inches(row_h_in)
+
+    for r_idx, row_vals in enumerate(all_rows):
+        is_header = bool(headers) and r_idx == 0
+        for c_idx, val in enumerate(row_vals):
+            cell = tbl.cell(r_idx, c_idx)
             cell.vertical_anchor = MSO_ANCHOR.MIDDLE
-            cell.margin_left = cell.margin_right = Inches(0.06)
-            cell.margin_top = cell.margin_bottom = Inches(0.03)
+            cell.margin_left = Inches(0.06)
+            cell.margin_right = Inches(0.06)
+            cell.margin_top = Inches(0.03)
+            cell.margin_bottom = Inches(0.03)
             cell.fill.solid()
-            cell.fill.fore_color.rgb = hdr_rgb if is_hdr else (RGBColor(246, 248, 252) if ri % 2 == 1 else RGBColor(255, 255, 255))
-            cell.text_frame.word_wrap = True
-            p = cell.text_frame.paragraphs[0]
-            p.alignment = PP_ALIGN.LEFT if ci == 0 else PP_ALIGN.CENTER
-            r = p.add_run()
-            r.text, r.font.size = val, Pt(cell_pt)
-            if is_hdr:
-                r.font.bold, r.font.color.rgb = True, RGBColor(255, 255, 255)
+            if is_header:
+                cell.fill.fore_color.rgb = accent_rgb
+            elif r_idx % 2 == 1:
+                cell.fill.fore_color.rgb = RGBColor(246, 248, 252)
             else:
-                r.font.color.rgb = RGBColor(28, 36, 48)
+                cell.fill.fore_color.rgb = RGBColor(255, 255, 255)
+
+            tf = cell.text_frame
+            tf.word_wrap = True
+            p = tf.paragraphs[0]
+            p.alignment = PP_ALIGN.LEFT if c_idx == 0 else PP_ALIGN.CENTER
+            r = p.add_run()
+            r.text = val
+            r.font.size = Pt(cell_font_pt)
+            if is_header:
+                r.font.bold = True
+                r.font.color.rgb = RGBColor(255, 255, 255)
+            else:
+                r.font.color.rgb = RGBColor(32, 38, 46)
+
     if caption:
-        add_caption_box(slide, caption, left, top + tbl_h + 0.10, width, cap_h, cap_rgb)
+        cap_top = top + actual_tbl_h + 0.12
+        tb = slide.shapes.add_textbox(Inches(left), Inches(cap_top), Inches(width), Inches(cap_h))
+        tf = tb.text_frame
+        tf.word_wrap = True
+        p = tf.paragraphs[0]
+        p.alignment = PP_ALIGN.CENTER
+        r = p.add_run()
+        r.text = caption
+        r.font.size = Pt(10.0)
+        r.font.italic = True
+        r.font.color.rgb = RGBColor(85, 95, 110)
+
     return True
 
 
-def add_callout_banner(slide: Any, text: str, accent_rgb: RGBColor, vctx: dict[str, Any]) -> None:
-    sl, st, sw, sh = vctx["safe_box"]
-    rect = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(sl), Inches(round(st + sh - 0.50, 3)), Inches(sw), Inches(0.46))
+def add_callout_banner(
+    slide: Any,
+    text: str,
+    slide_w_in: float,
+    slide_h_in: float,
+    accent_rgb: RGBColor,
+) -> None:
+    margin_x = 0.6
+    box_h = 0.48
+    top = slide_h_in - 0.92
+    box_w = slide_w_in - 2 * margin_x
+    rect = slide.shapes.add_shape(
+        MSO_SHAPE.ROUNDED_RECTANGLE,
+        Inches(margin_x),
+        Inches(top),
+        Inches(box_w),
+        Inches(box_h),
+    )
     rect.fill.solid()
-    rect.fill.fore_color.rgb = vctx["callout_bg"]
-    rect.line.color.rgb = vctx["callout_border"] or accent_rgb
+    rect.fill.fore_color.rgb = RGBColor(238, 244, 252)
+    rect.line.color.rgb = accent_rgb
     rect.line.width = Pt(1.0)
     tf = rect.text_frame
-    tf.word_wrap, tf.vertical_anchor = True, MSO_ANCHOR.MIDDLE
-    tf.margin_left = tf.margin_right = Inches(0.14)
-    tf.margin_top = tf.margin_bottom = Inches(0.04)
-    r = tf.paragraphs[0].add_run()
-    r.text, r.font.size, r.font.bold, r.font.color.rgb = text, Pt(11.5), True, vctx["callout_fg"]
+    tf.word_wrap = True
+    tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+    tf.margin_left = Inches(0.14)
+    tf.margin_right = Inches(0.14)
+    tf.margin_top = Inches(0.04)
+    tf.margin_bottom = Inches(0.04)
+    p = tf.paragraphs[0]
+    r = p.add_run()
+    r.text = text
+    r.font.size = Pt(11.5)
+    r.font.bold = True
+    r.font.color.rgb = RGBColor(28, 45, 72)
 
 
-def prune_unused_placeholders(slide: Any, used_ids: set[int]) -> None:
+def prune_unused_placeholders(slide: Any, used_shape_ids: set[int]) -> None:
+    """Remove untouched empty content/subtitle/picture placeholders cleanly from XML."""
     for sh in list(slide.shapes):
-        if not sh.is_placeholder or sh.shape_id in used_ids:
+        if not sh.is_placeholder:
+            continue
+        if sh.shape_id in used_shape_ids:
             continue
         try:
-            if sh.placeholder_format.type in CHROME_PH:
-                continue
+            ph_type = sh.placeholder_format.type
         except Exception:
             continue
-        if (sh.has_text_frame and sh.text_frame.text.strip()) or sh.shape_type == 13 or sh.has_table or sh.has_chart:
+        if ph_type in CHROME_PLACEHOLDER_TYPES:
             continue
-        if sh._element.getparent() is not None:
-            sh._element.getparent().remove(sh._element)
-
-
-def fit_box_aspect(box_in: list[float], ar: float | None, has_cap: bool) -> tuple[list[float], list[float] | None]:
-    l, t, w, h = box_in
-    cap_h = 0.46 if has_cap else 0.0
-    zh = max(0.8, h - cap_h - (0.06 if has_cap else 0.0))
-    ratio = ar if (ar and 0.25 <= ar <= 4.5) else 1.55
-    dw, dh = (w, w / ratio) if ratio > (w / zh) else (zh * ratio, zh)
-    dl, dt = l + (w - dw) / 2.0, t + (zh - dh) / 2.0
-    return [round(dl, 3), round(dt, 3), round(dw, 3), round(dh, 3)], ([round(l, 3), round(dt + dh + 0.05, 3), round(w, 3), round(cap_h, 3)] if has_cap else None)
-
-
-def collect_slide_chart_requests(
-    sl_spec: dict[str, Any], mode: str, starting_charts_by_slide: dict[int, list[dict[str, Any]]],
-    default_src_pptx: Path | None, search_roots: list[Path], exceptions: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    sid = str(sl_spec.get("slide_id") or "S??")
-    raw_reqs = ([sl_spec["native_chart"]] if isinstance(sl_spec.get("native_chart"), dict) else []) + [
-        r for r in (sl_spec.get("native_charts") or []) if isinstance(r, dict)
-    ]
-    resolved, scan_cache = [], {}
-
-    def _charts_for(p: Path) -> list[dict[str, Any]]:
-        k = p.resolve().as_posix()
-        if k not in scan_cache:
-            scan_cache[k] = scan_pptx_native_charts(p)
-        return scan_cache[k]
-
-    if raw_reqs:
-        for req in raw_reqs:
-            src_p = default_src_pptx
-            if req.get("source_pptx"):
-                cand = Path(str(req["source_pptx"]))
-                if not cand.exists():
-                    for r in search_roots:
-                        t = (r / str(req["source_pptx"])).resolve()
-                        if t.exists():
-                            cand = t
-                            break
-                src_p = cand
-            if not src_p or not src_p.exists():
-                exceptions.append(_exc("missing_native_chart", "warning", sid, f"Source PPTX missing for native_chart on {sid}."))
-                continue
-            all_ch = _charts_for(src_p)
-            src_sidx = req.get("source_slide_index") or sl_spec.get("source_slide_index")
-            want_part, want_cidx = str(req.get("chart_part") or "").lstrip("/"), int(req.get("chart_index") or 0)
-            matched = next((c for c in all_ch if want_part and c["chart_part"].lstrip("/") == want_part), None)
-            if matched is None and isinstance(src_sidx, int):
-                on_sl = [c for c in all_ch if c["source_slide_index"] == src_sidx]
-                if 0 <= want_cidx < len(on_sl):
-                    matched = on_sl[want_cidx]
-            if matched is None:
-                exceptions.append(_exc("missing_native_chart", "warning", sid, f"Native chart (slide={src_sidx}, idx={want_cidx}) not found in {src_p.name}."))
-                continue
-            resolved.append({"source_pptx": src_p.resolve(), "src_chart": matched, "box_in": req.get("box_in"), "caption": str(req.get("caption") or "").strip()})
-        return resolved
-
-    src_idx = sl_spec.get("source_slide_index")
-    if mode == "adapt" and isinstance(src_idx, int) and sl_spec.get("preserve_source_charts", True) is not False and not sl_spec.get("figure") and default_src_pptx and default_src_pptx.exists():
-        for ch in starting_charts_by_slide.get(src_idx, []):
-            resolved.append({"source_pptx": default_src_pptx.resolve(), "src_chart": ch, "box_in": None, "caption": ""})
-    return resolved
+        if sh.has_text_frame and sh.text_frame.text.strip():
+            continue
+        if sh.shape_type == 13 or sh.has_table:
+            continue
+        sp = sh._element
+        parent = sp.getparent()
+        if parent is not None:
+            parent.remove(sp)
 
 
 def populate_new_slide(
-    prs: Presentation, slide: Any, spec: dict[str, Any], accent_rgb: RGBColor, theme_rgb_map: dict[str, tuple[int, int, int]],
-    exceptions: list[dict[str, Any]], search_roots: list[Path], planned_charts: list[dict[str, Any]],
-    output_slide_number: int, migration_tasks: list[dict[str, Any]],
+    prs: Presentation,
+    slide: Any,
+    spec: dict[str, Any],
+    accent_rgb: RGBColor,
+    exceptions: list[dict[str, Any]],
+    search_roots: list[Path],
 ) -> None:
-    sid = str(spec.get("slide_id") or f"S{output_slide_number:02d}")
-    sw, sh = emu_to_in(prs.slide_width), emu_to_in(prs.slide_height)
-    vctx = get_slide_visual_ctx(slide, theme_rgb_map, sw, sh)
-    safe_l, safe_t, safe_w, safe_h = vctx["safe_box"]
-    safe_b = safe_t + safe_h
-    fg_fb = vctx["fg_rgb"] if vctx["need_fg_override"] else None
+    slide_id = str(spec.get("slide_id") or "S??")
+    slide_w = emu_to_in(prs.slide_width)
+    slide_h = emu_to_in(prs.slide_height)
     used_ids: set[int] = set()
 
-    title_ph = subtitle_ph = None
-    content_phs, picture_phs = [], []
+    # Categorize placeholders on this slide
+    title_ph = None
+    subtitle_ph = None
+    content_phs: list[Any] = []
+    picture_phs: list[Any] = []
     for ph in slide.placeholders:
         try:
             pt = ph.placeholder_format.type
         except Exception:
             continue
-        if pt in TITLE_PH and title_ph is None:
+        if pt in TITLE_PLACEHOLDER_TYPES and title_ph is None:
             title_ph = ph
         elif pt == PP_PLACEHOLDER.SUBTITLE and subtitle_ph is None:
             subtitle_ph = ph
-        elif pt in CONTENT_PH:
+        elif pt in CONTENT_PLACEHOLDER_TYPES:
             content_phs.append(ph)
         elif pt == PP_PLACEHOLDER.PICTURE:
             picture_phs.append(ph)
     content_phs.sort(key=lambda s: (s.left, s.top))
 
     has_callout = bool(spec.get("callout"))
-    content_top = max(safe_t, 1.42)
-    content_bottom = (safe_b - 0.58) if has_callout else safe_b
-    content_h = max(2.0, round(content_bottom - content_top, 3))
+    bottom_reserve = 1.05 if has_callout else 0.55
+    content_top = 1.45
+    content_h = max(2.2, slide_h - content_top - bottom_reserve)
 
+    # 1. Title
     title_text = str(spec.get("title") or "").strip()
     if title_text:
         if title_ph is not None:
             used_ids.add(title_ph.shape_id)
-            pref = 32.0 if str(spec.get("narrative_role") or "").lower() in ("title", "cover") else 24.0
-            write_single_text(title_ph.text_frame, title_text, emu_to_in(title_ph.width), emu_to_in(title_ph.height), pref, 18.0, True, capture_existing_text_style(title_ph.text_frame), fg_fb)
+            pref_pt = 32.0 if str(spec.get("narrative_role") or "").lower() in ("title", "cover") else 24.0
+            write_single_text(
+                title_ph.text_frame,
+                title_text,
+                emu_to_in(title_ph.width),
+                emu_to_in(title_ph.height),
+                preferred_pt=pref_pt,
+                min_pt=18.0,
+                bold=True,
+                preserve_style=capture_existing_text_style(title_ph.text_frame),
+            )
         else:
-            tb = slide.shapes.add_textbox(Inches(safe_l), Inches(0.4), Inches(safe_w), Inches(0.85))
+            tb = slide.shapes.add_textbox(Inches(0.6), Inches(0.4), Inches(slide_w - 1.2), Inches(0.85))
             used_ids.add(tb.shape_id)
-            write_single_text(tb.text_frame, title_text, safe_w, 0.85, 24.0, 18.0, True, fallback_rgb=vctx["fg_rgb"])
-            exceptions.append(_exc("slot_fallback", "info", sid, "Layout lacked title placeholder; added safe-margin textbox.", "Kept within safe margins."))
+            write_single_text(tb.text_frame, title_text, slide_w - 1.2, 0.85, 24.0, 18.0, bold=True)
+            exceptions.append(
+                {
+                    "category": "slot_fallback",
+                    "severity": "info",
+                    "slide_id": slide_id,
+                    "message": "Layout lacked a title placeholder; added safe-margin native textbox.",
+                    "mitigation": "Kept within master slide margins.",
+                }
+            )
 
+    # 2. Subtitle
     subtitle_text = str(spec.get("subtitle") or "").strip()
     if subtitle_text:
         if subtitle_ph is not None:
             used_ids.add(subtitle_ph.shape_id)
-            write_single_text(subtitle_ph.text_frame, subtitle_text, emu_to_in(subtitle_ph.width), emu_to_in(subtitle_ph.height), 16.0, 12.0, False, capture_existing_text_style(subtitle_ph.text_frame), fg_fb)
+            write_single_text(
+                subtitle_ph.text_frame,
+                subtitle_text,
+                emu_to_in(subtitle_ph.width),
+                emu_to_in(subtitle_ph.height),
+                preferred_pt=16.0,
+                min_pt=12.0,
+                preserve_style=capture_existing_text_style(subtitle_ph.text_frame),
+            )
         elif str(spec.get("narrative_role") or "").lower() in ("title", "cover"):
-            tb = slide.shapes.add_textbox(Inches(safe_l), Inches(sh * 0.54), Inches(safe_w), Inches(1.1))
+            tb = slide.shapes.add_textbox(Inches(0.8), Inches(slide_h * 0.52), Inches(slide_w - 1.6), Inches(1.2))
             used_ids.add(tb.shape_id)
-            write_single_text(tb.text_frame, subtitle_text, safe_w, 1.1, 16.0, 12.0, fallback_rgb=vctx["fg_rgb"])
+            write_single_text(tb.text_frame, subtitle_text, slide_w - 1.6, 1.2, 16.0, 12.0)
 
-    bullets, right_bullets = spec.get("bullets") or [], spec.get("right_bullets") or []
-    fig_spec, tbl_spec = spec.get("figure"), spec.get("table")
-    has_two = bool(bullets and (right_bullets or fig_spec or tbl_spec or planned_charts))
+    bullets = spec.get("bullets") or []
+    right_bullets = spec.get("right_bullets") or []
+    fig_spec = spec.get("figure")
+    tbl_spec = spec.get("table")
+    has_visual = bool(fig_spec or tbl_spec)
+    has_two_zones = bool(bullets and (right_bullets or has_visual))
 
+    # 3. Main bullets
     if bullets:
         if content_phs:
             ph = content_phs[0]
             used_ids.add(ph.shape_id)
-            ol, ot, ow, oh = emu_to_in(ph.left), emu_to_in(ph.top), emu_to_in(ph.width), emu_to_in(ph.height)
-            nl, nt = max(ol, safe_l), max(ot, content_top)
-            nw, nh = min(ow, (safe_l + safe_w) - nl), min(oh, content_bottom - nt)
-            if has_two and len(content_phs) == 1 and not picture_phs and nw > safe_w * 0.56:
-                nw = round(safe_w * 0.46, 3)
-            if any(abs(a - b) > 0.02 for a, b in ((nl, ol), (nt, ot), (nw, ow), (nh, oh))):
-                ph.left, ph.top, ph.width, ph.height = Inches(nl), Inches(nt), Inches(max(1.8, nw)), Inches(max(1.5, nh))
-            res = write_bullets_to_frame(ph.text_frame, bullets, emu_to_in(ph.width), emu_to_in(ph.height), 16.0, 12.0, capture_existing_text_style(ph.text_frame), fallback_rgb=fg_fb)
-            if res["tight_fit"]:
-                exceptions.append(_exc("tight_text_fit", "warning", sid, "Bullets approached placeholder height at 12pt.", "Auto-fitted to 12pt."))
-        else:
-            bw = round(safe_w * 0.46, 3) if has_two else safe_w
-            tb = slide.shapes.add_textbox(Inches(safe_l), Inches(content_top), Inches(bw), Inches(content_h))
-            used_ids.add(tb.shape_id)
-            write_bullets_to_frame(tb.text_frame, bullets, bw, content_h, 15.5, 12.0, fallback_rgb=vctx["fg_rgb"])
+            orig_l, orig_t, orig_w, orig_h = ph.left, ph.top, ph.width, ph.height
+            new_w, new_h = orig_w, orig_h
+            # If template only has 1 wide content placeholder AND we also need a right-side visual/column, shrink placeholder width cleanly
+            if has_two_zones and len(content_phs) == 1 and not picture_phs:
+                full_w = emu_to_in(orig_w)
+                if full_w > slide_w * 0.58:
+                    new_w = Inches(round(full_w * 0.48, 3))
+            if has_callout and (emu_to_in(orig_t) + emu_to_in(orig_h)) > (slide_h - 1.0):
+                new_h = Inches(max(1.8, (slide_h - 1.04) - emu_to_in(orig_t)))
+            if new_w != orig_w or new_h != orig_h:
+                # Write all four coordinates explicitly so OOXML xfrm preserves inherited left/top
+                ph.left, ph.top, ph.width, ph.height = orig_l, orig_t, new_w, new_h
 
+            res = write_bullets_to_frame(
+                ph.text_frame,
+                bullets,
+                emu_to_in(ph.width),
+                emu_to_in(ph.height),
+                preferred_pt=16.0,
+                min_pt=12.0,
+                preserve_style=capture_existing_text_style(ph.text_frame),
+            )
+            if res["tight_fit"]:
+                exceptions.append(
+                    {
+                        "category": "tight_text_fit",
+                        "severity": "warning",
+                        "slide_id": slide_id,
+                        "message": "Body bullets approached placeholder height even at 12pt; consider tightening copy.",
+                        "mitigation": "Auto-fitted to minimum readable 12pt.",
+                    }
+                )
+        else:
+            box_w = (slide_w - 1.5) * 0.48 if has_two_zones else (slide_w - 1.2)
+            tb = slide.shapes.add_textbox(Inches(0.6), Inches(content_top), Inches(box_w), Inches(content_h))
+            used_ids.add(tb.shape_id)
+            write_bullets_to_frame(tb.text_frame, bullets, box_w, content_h, preferred_pt=15.5, min_pt=12.0)
+
+    # 4. Right column bullets
     if right_bullets:
         if len(content_phs) >= 2:
             ph2 = content_phs[1]
             used_ids.add(ph2.shape_id)
-            ol2, ot2, ow2, oh2 = emu_to_in(ph2.left), emu_to_in(ph2.top), emu_to_in(ph2.width), emu_to_in(ph2.height)
-            nh2 = min(oh2, content_bottom - ot2)
-            if abs(nh2 - oh2) > 0.02:
-                ph2.left, ph2.top, ph2.width, ph2.height = Inches(ol2), Inches(ot2), Inches(ow2), Inches(max(1.5, nh2))
-            write_bullets_to_frame(ph2.text_frame, right_bullets, emu_to_in(ph2.width), emu_to_in(ph2.height), 16.0, 12.0, capture_existing_text_style(ph2.text_frame), fallback_rgb=fg_fb)
+            if has_callout and (emu_to_in(ph2.top) + emu_to_in(ph2.height)) > (slide_h - 1.0):
+                ol2, ot2, ow2, _ = ph2.left, ph2.top, ph2.width, ph2.height
+                ph2.left, ph2.top, ph2.width, ph2.height = ol2, ot2, ow2, Inches(max(1.8, (slide_h - 1.04) - emu_to_in(ot2)))
+            write_bullets_to_frame(
+                ph2.text_frame,
+                right_bullets,
+                emu_to_in(ph2.width),
+                emu_to_in(ph2.height),
+                preferred_pt=16.0,
+                min_pt=12.0,
+                preserve_style=capture_existing_text_style(ph2.text_frame),
+            )
         else:
-            lx, bw = round(safe_l + safe_w * 0.50, 3), round(safe_w * 0.50, 3)
-            tb = slide.shapes.add_textbox(Inches(lx), Inches(content_top), Inches(bw), Inches(content_h))
+            left_x = 0.6 + (slide_w - 1.5) * 0.51
+            box_w = (slide_w - 1.5) * 0.49
+            tb = slide.shapes.add_textbox(Inches(left_x), Inches(content_top), Inches(box_w), Inches(content_h))
             used_ids.add(tb.shape_id)
-            write_bullets_to_frame(tb.text_frame, right_bullets, bw, content_h, 15.5, 12.0, fallback_rgb=vctx["fg_rgb"])
+            write_bullets_to_frame(tb.text_frame, right_bullets, box_w, content_h, preferred_pt=15.5, min_pt=12.0)
 
+    # Helper to compute visual zone box
     def resolve_visual_box(custom_box: Any) -> list[float]:
         if isinstance(custom_box, list) and len(custom_box) == 4:
             return [float(x) for x in custom_box]
-        for ph_cand in ([picture_phs[0]] if picture_phs else []) + ([content_phs[1]] if (bullets and len(content_phs) >= 2 and not right_bullets) else []):
-            l, t, w, h = emu_to_in(ph_cand.left), emu_to_in(ph_cand.top), emu_to_in(ph_cand.width), emu_to_in(ph_cand.height)
+        if picture_phs:
+            ph = picture_phs[0]
+            w, h = emu_to_in(ph.width), emu_to_in(ph.height)
             if w > 1.0 and h > 1.0:
-                nl, nt = max(l, safe_l), max(t, content_top)
-                return [round(nl, 3), round(nt, 3), round(min(w, safe_l + safe_w - nl), 3), round(min(h, max(1.5, content_bottom - nt)), 3)]
+                if has_callout and (emu_to_in(ph.top) + h) > (slide_h - 1.0):
+                    h = max(1.6, (slide_h - 1.04) - emu_to_in(ph.top))
+                return [emu_to_in(ph.left), emu_to_in(ph.top), w, h]
+        if bullets and len(content_phs) >= 2 and not right_bullets:
+            ph2 = content_phs[1]
+            w, h = emu_to_in(ph2.width), emu_to_in(ph2.height)
+            if w > 1.0 and h > 1.0:
+                if has_callout and (emu_to_in(ph2.top) + h) > (slide_h - 1.0):
+                    h = max(1.6, (slide_h - 1.04) - emu_to_in(ph2.top))
+                return [emu_to_in(ph2.left), emu_to_in(ph2.top), w, h]
         if bullets:
-            return [round(safe_l + safe_w * 0.49, 3), round(content_top, 3), round(safe_w * 0.51, 3), round(content_h, 3)]
-        return [round(safe_l, 3), round(content_top, 3), round(safe_w, 3), round(content_h, 3)]
+            left_x = 0.6 + (slide_w - 1.5) * 0.51
+            box_w = (slide_w - 1.5) * 0.49
+            return [round(left_x, 3), content_top, round(box_w, 3), round(content_h, 3)]
+        if content_phs and not bullets:
+            ph = content_phs[0]
+            w, h = emu_to_in(ph.width), emu_to_in(ph.height)
+            if w > 1.0 and h > 1.0:
+                if has_callout and (emu_to_in(ph.top) + h) > (slide_h - 1.0):
+                    h = max(1.8, (slide_h - 1.04) - emu_to_in(ph.top))
+                return [emu_to_in(ph.left), emu_to_in(ph.top), w, h]
+        return [0.65, content_top, round(slide_w - 1.3, 3), round(content_h, 3)]
 
+    # 5. Figure
     if isinstance(fig_spec, dict):
-        insert_figure_in_box(slide, fig_spec, resolve_visual_box(fig_spec.get("box_in")), exceptions, sid, search_roots, vctx["caption_rgb"])
+        vbox = resolve_visual_box(fig_spec.get("box_in"))
+        insert_figure_in_box(slide, fig_spec, vbox, exceptions, slide_id, search_roots)
+
+    # 6. Table
     if isinstance(tbl_spec, dict):
         tbox = resolve_visual_box(tbl_spec.get("box_in"))
         if isinstance(fig_spec, dict) and not tbl_spec.get("box_in"):
-            tbox = [safe_l, round(content_top + content_h * 0.52, 3), safe_w, round(content_h * 0.46, 3)]
-        insert_table_in_box(slide, tbl_spec, tbox, accent_rgb, vctx["caption_rgb"])
+            # Place table below figure or in second half if both exist on same slide
+            tbox = [0.6, round(content_top + content_h * 0.52, 3), round(slide_w - 1.2, 3), round(content_h * 0.46, 3)]
+        insert_table_in_box(slide, tbl_spec, tbox, accent_rgb)
 
-    if planned_charts:
-        base_v, n_ch = resolve_visual_box(None), len(planned_charts)
-        for ci, creq in enumerate(planned_charts):
-            if isinstance(creq.get("box_in"), list) and len(creq["box_in"]) == 4:
-                slot = [float(x) for x in creq["box_in"]]
-            elif n_ch == 1:
-                slot = base_v
-            else:
-                sub_w = round((base_v[2] - 0.22 * (n_ch - 1)) / n_ch, 3)
-                slot = [round(base_v[0] + ci * (sub_w + 0.22), 3), base_v[1], sub_w, base_v[3]]
-            cap = creq.get("caption") or ""
-            fitted, cap_b = fit_box_aspect(slot, creq["src_chart"].get("aspect_ratio"), bool(cap))
-            if cap and cap_b:
-                add_caption_box(slide, cap, cap_b[0], cap_b[1], cap_b[2], cap_b[3], vctx["caption_rgb"])
-            migration_tasks.append({"slide_id": sid, "output_slide_number": output_slide_number, "source_pptx": creq["source_pptx"], "src_chart": creq["src_chart"], "target_box_in": fitted})
-
+    # 7. Callout banner
     if has_callout:
-        add_callout_banner(slide, str(spec["callout"]).strip(), accent_rgb, vctx)
-    if str(spec.get("speaker_notes") or "").strip():
-        slide.notes_slide.notes_text_frame.text = str(spec["speaker_notes"]).strip()
+        add_callout_banner(slide, str(spec["callout"]).strip(), slide_w, slide_h, accent_rgb)
+
+    # 8. Speaker notes
+    notes_text = str(spec.get("speaker_notes") or "").strip()
+    if notes_text:
+        slide.notes_slide.notes_text_frame.text = notes_text
+
+    # 9. Clean up untouched empty placeholders so no "Click to add text" leaks out
     prune_unused_placeholders(slide, used_ids)
 
 
 def apply_targeted_edit_to_slide(
-    prs: Presentation, slide: Any, spec: dict[str, Any], accent_rgb: RGBColor,
-    theme_rgb_map: dict[str, tuple[int, int, int]], exceptions: list[dict[str, Any]], search_roots: list[Path],
+    prs: Presentation,
+    slide: Any,
+    spec: dict[str, Any],
+    accent_rgb: RGBColor,
+    exceptions: list[dict[str, Any]],
+    search_roots: list[Path],
 ) -> None:
-    sid = str(spec.get("slide_id") or "S??")
-    sw, sh = emu_to_in(prs.slide_width), emu_to_in(prs.slide_height)
-    vctx = get_slide_visual_ctx(slide, theme_rgb_map, sw, sh)
-    chart_boxes = [[emu_to_in(s.left), emu_to_in(s.top), emu_to_in(s.width), emu_to_in(s.height)] for s in slide.shapes if s.has_chart]
+    """Non-destructively update only the requested slots on an existing slide."""
+    slide_id = str(spec.get("slide_id") or "S??")
+    slide_w = emu_to_in(prs.slide_width)
+    slide_h = emu_to_in(prs.slide_height)
 
+    # 1. Explicit slot_edits (highest precision)
     for se in spec.get("slot_edits") or []:
-        tgt = next((s for s in slide.shapes if se.get("placeholder_idx") is not None and s.is_placeholder and s.placeholder_format.idx == int(se["placeholder_idx"])), None)
-        if tgt is None and se.get("shape_name"):
-            tgt = next((s for s in slide.shapes if s.name == se["shape_name"]), None)
-        if tgt is not None and tgt.has_text_frame and not tgt.has_chart:
-            st = capture_existing_text_style(tgt.text_frame)
+        target_sh = None
+        if "placeholder_idx" in se and se["placeholder_idx"] is not None:
+            for sh in slide.shapes:
+                if sh.is_placeholder and sh.placeholder_format.idx == int(se["placeholder_idx"]):
+                    target_sh = sh
+                    break
+        if target_sh is None and se.get("shape_name"):
+            for sh in slide.shapes:
+                if sh.name == se["shape_name"]:
+                    target_sh = sh
+                    break
+        if target_sh is not None and target_sh.has_text_frame:
+            st = capture_existing_text_style(target_sh.text_frame)
             if se.get("bullets"):
-                write_bullets_to_frame(tgt.text_frame, se["bullets"], emu_to_in(tgt.width), emu_to_in(tgt.height), preserve_style=st)
+                write_bullets_to_frame(
+                    target_sh.text_frame,
+                    se["bullets"],
+                    emu_to_in(target_sh.width),
+                    emu_to_in(target_sh.height),
+                    preserve_style=st,
+                )
             elif "text" in se:
-                write_single_text(tgt.text_frame, str(se["text"]), emu_to_in(tgt.width), emu_to_in(tgt.height), st.get("font_size_pt") or 16.0, 11.0, preserve_style=st)
+                write_single_text(
+                    target_sh.text_frame,
+                    str(se["text"]),
+                    emu_to_in(target_sh.width),
+                    emu_to_in(target_sh.height),
+                    preferred_pt=st.get("font_size_pt") or 16.0,
+                    min_pt=11.0,
+                    preserve_style=st,
+                )
 
+    # 2. Title update
     if spec.get("title"):
-        t_sh = slide.shapes.title or next((s for s in slide.shapes if s.is_placeholder and s.placeholder_format.idx == 0), None)
+        t_sh = slide.shapes.title
+        if t_sh is None:
+            for sh in slide.shapes:
+                if sh.is_placeholder and sh.placeholder_format.idx == 0:
+                    t_sh = sh
+                    break
         if t_sh is not None and t_sh.has_text_frame:
             st = capture_existing_text_style(t_sh.text_frame)
-            write_single_text(t_sh.text_frame, str(spec["title"]), emu_to_in(t_sh.width), emu_to_in(t_sh.height), st.get("font_size_pt") or 24.0, 18.0, True, st)
+            write_single_text(
+                t_sh.text_frame,
+                str(spec["title"]),
+                emu_to_in(t_sh.width),
+                emu_to_in(t_sh.height),
+                preferred_pt=st.get("font_size_pt") or 24.0,
+                min_pt=18.0,
+                bold=True,
+                preserve_style=st,
+            )
 
+    # 3. Body bullets update
     if spec.get("bullets"):
-        body_sh = next((s for s in slide.shapes if s != slide.shapes.title and not s.has_chart and s.is_placeholder and s.placeholder_format.type in CONTENT_PH), None)
+        body_sh = None
+        for sh in slide.shapes:
+            if sh == slide.shapes.title:
+                continue
+            if sh.is_placeholder:
+                try:
+                    if sh.placeholder_format.type in CONTENT_PLACEHOLDER_TYPES:
+                        body_sh = sh
+                        break
+                except Exception:
+                    pass
         if body_sh is None:
-            cands = [s for s in slide.shapes if s.has_text_frame and not s.has_chart and s != slide.shapes.title]
-            body_sh = max(cands, key=lambda s: s.width * s.height) if cands else None
+            # Pick the largest non-title text shape
+            candidates = [s for s in slide.shapes if s.has_text_frame and s != slide.shapes.title]
+            if candidates:
+                body_sh = max(candidates, key=lambda s: s.width * s.height)
         if body_sh is not None:
             st = capture_existing_text_style(body_sh.text_frame)
-            write_bullets_to_frame(body_sh.text_frame, spec["bullets"], emu_to_in(body_sh.width), emu_to_in(body_sh.height), st.get("font_size_pt") or 16.0, 12.0, st)
+            write_bullets_to_frame(
+                body_sh.text_frame,
+                spec["bullets"],
+                emu_to_in(body_sh.width),
+                emu_to_in(body_sh.height),
+                preferred_pt=st.get("font_size_pt") or 16.0,
+                min_pt=12.0,
+                preserve_style=st,
+            )
 
+    # 4. Figure replacement / insertion
     if isinstance(spec.get("figure"), dict):
         fig = spec["figure"]
         box_in = fig.get("box_in")
         if not box_in:
+            # Reuse existing picture bbox if replacing a picture
             old_pics = [s for s in slide.shapes if s.shape_type == 13]
             if old_pics:
                 op = old_pics[0]
                 box_in = [emu_to_in(op.left), emu_to_in(op.top), emu_to_in(op.width), emu_to_in(op.height)]
-                if op._element.getparent() is not None:
-                    op._element.getparent().remove(op._element)
-            elif chart_boxes:
-                cb = chart_boxes[0]
-                box_in = [0.6, 1.5, max(2.8, cb[0] - 0.85), round(sh - 2.2, 3)] if cb[0] > sw * 0.42 else [round(cb[0] + cb[2] + 0.25, 3), 1.5, max(2.8, sw - (cb[0] + cb[2] + 0.85)), round(sh - 2.2, 3)]
+                sp = op._element
+                if sp.getparent() is not None:
+                    sp.getparent().remove(sp)
             else:
-                box_in = [round(sw * 0.52, 3), 1.45, round(sw * 0.43, 3), round(sh - 2.1, 3)]
-        insert_figure_in_box(slide, fig, box_in, exceptions, sid, search_roots, vctx["caption_rgb"])
+                box_in = [round(slide_w * 0.52, 3), 1.45, round(slide_w * 0.43, 3), round(slide_h - 2.1, 3)]
+        insert_figure_in_box(slide, fig, box_in, exceptions, slide_id, search_roots)
 
+    # 5. Table insertion
     if isinstance(spec.get("table"), dict):
-        insert_table_in_box(slide, spec["table"], spec["table"].get("box_in") or [0.65, 1.55, round(sw - 1.3, 3), round(sh - 2.3, 3)], accent_rgb, vctx["caption_rgb"])
+        tbl = spec["table"]
+        tbox = tbl.get("box_in") or [0.65, 1.55, round(slide_w - 1.3, 3), round(slide_h - 2.3, 3)]
+        insert_table_in_box(slide, tbl, tbox, accent_rgb)
+
+    # 6. Callout
     if spec.get("callout"):
-        add_callout_banner(slide, str(spec["callout"]), accent_rgb, vctx)
+        add_callout_banner(slide, str(spec["callout"]), slide_w, slide_h, accent_rgb)
+
+    # 7. Speaker notes
     if "speaker_notes" in spec and spec["speaker_notes"] is not None:
         slide.notes_slide.notes_text_frame.text = str(spec["speaker_notes"])
 
 
-# ---------------- Lossless OOXML Native Chart Migration Engine ----------------
-
-def _read_ct_maps(ct_bytes: bytes) -> tuple[dict[str, str], dict[str, str]]:
-    defaults, overrides = {}, {}
-    for ch in LET.fromstring(ct_bytes):
-        tag = local_tag(ch.tag)
-        if tag == "Default":
-            defaults[ch.attrib.get("Extension", "").lower()] = ch.attrib.get("ContentType", "")
-        elif tag == "Override":
-            overrides[ch.attrib.get("PartName", "").lstrip("/")] = ch.attrib.get("ContentType", "")
-    return defaults, overrides
-
-
-def _allocate_unique_part(src_part: str, used: set[str]) -> str:
-    norm = src_part.lstrip("/")
-    if norm not in used:
-        used.add(norm)
-        return norm
-    d, (stem, ext) = posixpath.dirname(norm), posixpath.splitext(posixpath.basename(norm))
-    m = re.match(r"^(.*?)(\d+)$", stem)
-    prefix, num = (m.group(1), int(m.group(2))) if m else (stem, 1)
-    while True:
-        cand = f"{d}/{prefix}{num}{ext}" if d else f"{prefix}{num}{ext}"
-        if cand not in used:
-            used.add(cand)
-            return cand
-        num += 1
-
-
-def _infer_content_type(part: str, defs: dict[str, str], ovrs: dict[str, str]) -> tuple[bool, str]:
-    norm = part.lstrip("/")
-    if norm in ovrs:
-        return True, ovrs[norm]
-    low = norm.lower()
-    if "/charts/chart" in low and low.endswith(".xml"):
-        return True, "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"
-    if "/charts/style" in low and low.endswith(".xml"):
-        return True, "application/vnd.ms-office.chartstyle+xml"
-    if "/charts/colors" in low and low.endswith(".xml"):
-        return True, "application/vnd.ms-office.chartcolorstyle+xml"
-    if "/drawings/" in low and low.endswith(".xml"):
-        return True, "application/vnd.openxmlformats-officedocument.drawingml.chartshapes+xml"
-    ext = posixpath.splitext(low)[1].lstrip(".")
-    if ext in defs:
-        return False, defs[ext]
-    if ext in DEFAULT_CT:
-        return False, DEFAULT_CT[ext]
-    return True, "application/octet-stream"
-
-
-def _ensure_content_type(ct_root: Any, dst_part: str, is_ovr: bool, ctype: str) -> None:
-    norm, ext = dst_part.lstrip("/"), posixpath.splitext(dst_part)[1].lstrip(".").lower()
-    if not is_ovr and ext:
-        if ext not in {c.attrib.get("Extension", "").lower() for c in ct_root if local_tag(c.tag) == "Default"}:
-            LET.SubElement(ct_root, f"{{{NS_CT}}}Default", Extension=ext, ContentType=ctype)
-        return
-    if norm not in {c.attrib.get("PartName", "").lstrip("/") for c in ct_root if local_tag(c.tag) == "Override"}:
-        LET.SubElement(ct_root, f"{{{NS_CT}}}Override", PartName="/" + norm, ContentType=ctype)
-
-
-def migrate_native_charts_ooxml(out_pptx: Path, migration_tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if not migration_tasks:
-        return []
-    with zipfile.ZipFile(out_pptx, "r") as zf:
-        out_files = {n: zf.read(n) for n in zf.namelist()}
-        out_slide_parts = get_ordered_slide_parts(zf)
-    used, ct_root, migrated_log = set(out_files.keys()), LET.fromstring(out_files["[Content_Types].xml"]), []
-    src_zips: dict[str, zipfile.ZipFile] = {}
-    src_ct_cache: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
-
-    def _copy_tree(zf_src: zipfile.ZipFile, sdef: dict[str, str], sovr: dict[str, str], src_part: str, log: list[dict[str, str]]) -> str:
-        ns = src_part.lstrip("/")
-        dst = _allocate_unique_part(ns, used)
-        out_files[dst] = zf_src.read(ns)
-        is_ovr, ctype = _infer_content_type(ns, sdef, sovr)
-        _ensure_content_type(ct_root, dst, is_ovr, ctype)
-        srp = rels_path_for(ns)
-        if srp in zf_src.namelist():
-            r_root = LET.fromstring(zf_src.read(srp))
-            for rel in r_root:
-                if local_tag(rel.tag) != "Relationship" or rel.attrib.get("TargetMode", "").lower() == "external":
-                    continue
-                tgt = rel.attrib.get("Target", "")
-                csrc = resolve_rel_target(ns, tgt) if tgt else ""
-                if csrc and csrc in zf_src.namelist():
-                    cdst = _copy_tree(zf_src, sdef, sovr, csrc, log)
-                    rel.attrib["Target"] = posixpath.relpath(cdst, posixpath.dirname(dst))
-                    log.append({"src": csrc, "dst": cdst, "rel_type": rel.attrib.get("Type", "")})
-            drp = rels_path_for(dst)
-            used.add(drp)
-            out_files[drp] = LET.tostring(r_root, xml_declaration=True, encoding="UTF-8", standalone=True)
-        return dst
-
-    try:
-        for task in migration_tasks:
-            out_snum = int(task["output_slide_number"])
-            if not (1 <= out_snum <= len(out_slide_parts)):
-                continue
-            dst_sp = out_slide_parts[out_snum - 1]
-            src_key = Path(task["source_pptx"]).as_posix()
-            if src_key not in src_zips:
-                src_zips[src_key] = zipfile.ZipFile(task["source_pptx"], "r")
-                src_ct_cache[src_key] = _read_ct_maps(src_zips[src_key].read("[Content_Types].xml"))
-            zf_src, (sdef, sovr) = src_zips[src_key], src_ct_cache[src_key]
-            sc = task["src_chart"]
-            if sc["chart_part"] not in zf_src.namelist() or sc["slide_part"] not in zf_src.namelist():
-                continue
-            found_gf = None
-            for gf in LET.fromstring(zf_src.read(sc["slide_part"])).iter(f"{{{NS_P}}}graphicFrame"):
-                gd = gf.find(f".//{{{NS_A}}}graphicData")
-                cr = gd.find(f"{{{NS_C}}}chart") if (gd is not None and gd.attrib.get("uri") == CHART_GRAPHIC_URI) else None
-                if cr is not None and cr.attrib.get(f"{{{NS_R}}}id") == sc["r_id"]:
-                    found_gf = gf
-                    break
-            if found_gf is None:
-                continue
-
-            copied: list[dict[str, str]] = []
-            dst_cp = _copy_tree(zf_src, sdef, sovr, sc["chart_part"], copied)
-            dst_srp = rels_path_for(dst_sp)
-            rels_root = LET.fromstring(out_files[dst_srp]) if dst_srp in out_files else LET.Element(f"{{{NS_REL}}}Relationships", nsmap={None: NS_REL})
-            max_r = max((int(m.group(1)) for c in rels_root if (m := re.match(r"^rId(\d+)$", c.attrib.get("Id", "")))), default=0)
-            new_rid = f"rId{max_r + 1}"
-            LET.SubElement(rels_root, f"{{{NS_REL}}}Relationship", Id=new_rid, Type=CHART_REL_TYPE, Target=posixpath.relpath(dst_cp, posixpath.dirname(dst_sp)))
-            out_files[dst_srp] = LET.tostring(rels_root, xml_declaration=True, encoding="UTF-8", standalone=True)
-            used.add(dst_srp)
-
-            dst_sroot = LET.fromstring(out_files[dst_sp])
-            sp_tree = dst_sroot.find(f"{{{NS_P}}}cSld/{{{NS_P}}}spTree")
-            if sp_tree is None:
-                continue
-            new_gf = copy.deepcopy(found_gf)
-            new_id = max((int(e.attrib["id"]) for e in dst_sroot.iter() if local_tag(e.tag) == "cNvPr" and e.attrib.get("id", "").isdigit()), default=1) + 1
-            cnv = new_gf.find(f"./{{{NS_P}}}nvGraphicFramePr/{{{NS_P}}}cNvPr")
-            if cnv is not None:
-                cnv.attrib["id"], cnv.attrib["name"] = str(new_id), f"Migrated Chart {new_id}"
-            cr_new = new_gf.find(f".//{{{NS_C}}}chart")
-            if cr_new is not None:
-                cr_new.attrib[f"{{{NS_R}}}id"] = new_rid
-            xfrm = new_gf.find(f"./{{{NS_P}}}xfrm")
-            if xfrm is None:
-                xfrm = LET.Element(f"{{{NS_P}}}xfrm")
-                new_gf.insert(1, xfrm)
-            off = xfrm.find(f"{{{NS_A}}}off") if xfrm.find(f"{{{NS_A}}}off") is not None else LET.SubElement(xfrm, f"{{{NS_A}}}off")
-            ext = xfrm.find(f"{{{NS_A}}}ext") if xfrm.find(f"{{{NS_A}}}ext") is not None else LET.SubElement(xfrm, f"{{{NS_A}}}ext")
-            bl, bt, bw, bh = task["target_box_in"]
-            off.attrib["x"], off.attrib["y"] = str(in_to_emu(bl)), str(in_to_emu(bt))
-            ext.attrib["cx"], ext.attrib["cy"] = str(in_to_emu(bw)), str(in_to_emu(bh))
-            sp_tree.append(new_gf)
-            out_files[dst_sp] = LET.tostring(dst_sroot, xml_declaration=True, encoding="UTF-8", standalone=True)
-
-            mig_wbs = [{"src": c["src"], "dst": c["dst"], **check_embedded_xlsx(out_files[c["dst"]])} for c in copied if c["dst"].lower().endswith((".xlsx", ".xlsm"))]
-            migrated_log.append({
-                "slide_id": task["slide_id"], "output_slide_number": out_snum, "source_slide_index": sc["source_slide_index"],
-                "source_chart_part": sc["chart_part"], "dest_chart_part": dst_cp, "chart_types": sc.get("chart_types") or [],
-                "series_count": sc.get("series_count") or 0, "box_in": task["target_box_in"],
-                "copied_related_parts": copied, "embedded_workbooks": mig_wbs,
-            })
-    finally:
-        for zf_s in src_zips.values():
-            zf_s.close()
-
-    out_files["[Content_Types].xml"] = LET.tostring(ct_root, xml_declaration=True, encoding="UTF-8", standalone=True)
-    ensure_dir(out_pptx.parent)
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_pptx_", suffix=".pptx", dir=str(out_pptx.parent))
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-            for name, data in out_files.items():
-                zout.writestr(name, data)
-        tmp_path.replace(out_pptx)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    return migrated_log
-
-
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Generate, non-destructively edit, or adapt academic PPTX.")
-    ap.add_argument("--spec")
-    ap.add_argument("--profile", default="/app/work/case_profile.json")
-    ap.add_argument("--out-pptx", default="/app/output/presentation.pptx")
-    ap.add_argument("--work-dir", default="/app/work")
-    ap.add_argument("--rollback", default=None)
-    args = ap.parse_args()
+    parser = argparse.ArgumentParser(description="Generate, non-destructively edit, or adapt academic PPTX.")
+    parser.add_argument("--spec", help="Path to deck_spec.json.")
+    parser.add_argument("--profile", default="/app/work/case_profile.json", help="Path to case_profile.json.")
+    parser.add_argument("--out-pptx", default="/app/output/presentation.pptx", help="Output editable PPTX path.")
+    parser.add_argument("--work-dir", default="/app/work", help="Working directory for snapshots and diff_log.json.")
+    parser.add_argument("--rollback", default=None, help="Restore a previously saved snapshot PPTX to --out-pptx.")
+    args = parser.parse_args()
 
-    out_pptx, work_dir = Path(args.out_pptx), ensure_dir(Path(args.work_dir))
+    out_pptx = Path(args.out_pptx)
+    work_dir = ensure_dir(Path(args.work_dir))
     snap_dir = ensure_dir(work_dir / "snapshots")
+
     if args.rollback:
         snap = Path(args.rollback)
         if not snap.exists():
@@ -837,136 +923,244 @@ def main() -> int:
         shutil.copy2(snap, out_pptx)
         print(f"[build_or_edit_deck] rolled_back={snap.as_posix()} -> {out_pptx.as_posix()}")
         return 0
+
     if not args.spec:
         print("[build_or_edit_deck] ERROR: --spec is required unless --rollback is used.", file=sys.stderr)
         return 2
 
     spec = read_json(Path(args.spec))
     profile = read_json(Path(args.profile)) if Path(args.profile).exists() else {}
+
     mode = str(spec.get("mode") or profile.get("mode") or "generate").lower()
-    template_path = Path(t) if (t := spec.get("template_path") or profile.get("template_path")) else None
-    starting_path = Path(s) if (s := spec.get("starting_deck_path") or profile.get("starting_deck_path")) else None
-    search_roots = [Path(args.spec).resolve().parent, work_dir, work_dir / "extracted_figures"]
+    template_path_str = spec.get("template_path") or profile.get("template_path")
+    starting_path_str = spec.get("starting_deck_path") or profile.get("starting_deck_path")
+
+    template_path = Path(template_path_str) if template_path_str else None
+    starting_path = Path(starting_path_str) if starting_path_str else None
+
+    search_roots: list[Path] = [Path(args.spec).resolve().parent, work_dir, work_dir / "extracted_figures"]
     if profile.get("input_dir"):
         inp = Path(profile["input_dir"])
         search_roots.extend([inp, inp / "artifacts", inp / "figures"])
-    tcols = ((profile.get("template_info") or {}).get("theme") or {}).get("colors") or {}
-    accent_rgb = parse_hex_color(tcols.get("accent1") or tcols.get("dk2"), (31, 78, 121))
+
+    theme_colors = ((profile.get("template_info") or {}).get("theme") or {}).get("colors") or {}
+    accent_rgb = parse_hex_color(theme_colors.get("accent1") or theme_colors.get("dk2"), (31, 78, 121))
 
     exceptions: list[dict[str, Any]] = list(spec.get("exceptions") or [])
-    diff_entries, migration_tasks = [], []
-    snapshot_saved, master_preserved = None, True
+    diff_entries: list[dict[str, Any]] = []
+    snapshot_saved: str | None = None
+    master_preserved = True
+
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
+    # Capture starting deck baseline if present
     starting_before_map: dict[int, dict[str, Any]] = {}
-    starting_charts_by_slide: dict[int, list[dict[str, Any]]] = {}
     if starting_path and starting_path.exists():
         snap_file = snap_dir / f"pre_{mode}_{ts}.pptx"
         shutil.copy2(starting_path, snap_file)
         snapshot_saved = snap_file.as_posix()
-        for ch in scan_pptx_native_charts(starting_path):
-            starting_charts_by_slide.setdefault(int(ch["source_slide_index"]), []).append(ch)
-        for idx, sl in enumerate(Presentation(str(starting_path)).slides, start=1):
-            starting_before_map[idx] = capture_slide_snapshot(sl, idx, starting_charts_by_slide.get(idx))
+        orig_prs = Presentation(str(starting_path))
+        for idx, sl in enumerate(orig_prs.slides, start=1):
+            starting_before_map[idx] = capture_slide_snapshot(sl, idx)
 
     if mode == "edit" and starting_path and starting_path.exists():
         prs = Presentation(str(starting_path))
-        theme_rgb_map = extract_theme_color_map(prs)
-        orig_els = list(prs.slides._sldIdLst)
-        orig_slides = {i + 1: prs.slides[i] for i in range(len(prs.slides))}
-        orig_el_map = {i + 1: orig_els[i] for i in range(len(orig_els))}
-        desired_els: list[Any] = []
+        orig_sld_ids = list(prs.slides._sldIdLst)
+        orig_slides_by_1idx = {i + 1: prs.slides[i] for i in range(len(prs.slides))}
+        orig_sld_el_by_1idx = {i + 1: orig_sld_ids[i] for i in range(len(orig_sld_ids))}
+
+        desired_order_els: list[Any] = []
+        kept_or_edited_1idxs: set[int] = set()
 
         for sl_spec in spec.get("slides") or []:
-            act, src_idx = str(sl_spec.get("action") or "keep").lower(), sl_spec.get("source_slide_index")
-            sid, reason = str(sl_spec.get("slide_id") or f"S{len(diff_entries) + 1:02d}"), str(sl_spec.get("edit_reason") or "")
-            if act == "delete" and isinstance(src_idx, int) and src_idx in orig_slides:
-                diff_entries.append({"slide_id": sid, "action": "delete", "source_slide_index": src_idx, "output_slide_number": None, "before": starting_before_map.get(src_idx), "after": None, "reason": reason or "Deleted."})
-            elif act == "keep" and isinstance(src_idx, int) and src_idx in orig_slides:
-                desired_els.append(orig_el_map[src_idx])
-                snap_obj = starting_before_map.get(src_idx)
-                diff_entries.append({"slide_id": sid, "action": "keep", "source_slide_index": src_idx, "output_slide_number": len(desired_els), "before": snap_obj, "after": snap_obj, "unchanged": True, "reason": reason or "Preserved verbatim."})
-            elif act == "edit" and isinstance(src_idx, int) and src_idx in orig_slides:
-                so = orig_slides[src_idx]
-                apply_targeted_edit_to_slide(prs, so, sl_spec, accent_rgb, theme_rgb_map, exceptions, search_roots)
-                desired_els.append(orig_el_map[src_idx])
-                on = len(desired_els)
-                for creq in collect_slide_chart_requests(sl_spec, "edit", starting_charts_by_slide, starting_path, search_roots, exceptions):
-                    vctx = get_slide_visual_ctx(so, theme_rgb_map, emu_to_in(prs.slide_width), emu_to_in(prs.slide_height))
-                    slot = creq.get("box_in") or [round(vctx["safe_box"][0] + vctx["safe_box"][2] * 0.49, 3), 1.45, round(vctx["safe_box"][2] * 0.51, 3), round(vctx["safe_box"][3] - 0.2, 3)]
-                    fitted, cap_b = fit_box_aspect(slot, creq["src_chart"].get("aspect_ratio"), bool(creq.get("caption")))
-                    if creq.get("caption") and cap_b:
-                        add_caption_box(so, creq["caption"], cap_b[0], cap_b[1], cap_b[2], cap_b[3], vctx["caption_rgb"])
-                    migration_tasks.append({"slide_id": sid, "output_slide_number": on, "source_pptx": creq["source_pptx"], "src_chart": creq["src_chart"], "target_box_in": fitted})
-                diff_entries.append({"slide_id": sid, "action": "edit", "source_slide_index": src_idx, "output_slide_number": on, "before": starting_before_map.get(src_idx), "after": capture_slide_snapshot(so, on, starting_charts_by_slide.get(src_idx)), "unchanged": False, "reason": reason or "Targeted edit."})
-            elif act in ("add", "create"):
-                planned = collect_slide_chart_requests(sl_spec, "edit", starting_charts_by_slide, starting_path, search_roots, exceptions)
-                nsl = prs.slides.add_slide(choose_layout(prs, sl_spec, bool(planned)))
-                desired_els.append(prs.slides._sldIdLst[-1])
-                on = len(desired_els)
-                populate_new_slide(prs, nsl, sl_spec, accent_rgb, theme_rgb_map, exceptions, search_roots, planned, on, migration_tasks)
-                diff_entries.append({"slide_id": sid, "action": "add", "source_slide_index": None, "output_slide_number": on, "before": None, "after": capture_slide_snapshot(nsl, on), "unchanged": False, "reason": reason or "Added slide."})
+            action = str(sl_spec.get("action") or "keep").lower()
+            src_idx = sl_spec.get("source_slide_index")
+            sid = str(sl_spec.get("slide_id") or f"S{len(diff_entries) + 1:02d}")
+            reason = str(sl_spec.get("edit_reason") or "")
 
-        sld_lst, keep_set = prs.slides._sldIdLst, set(desired_els)
-        for el in list(sld_lst):
-            if el not in keep_set:
+            if action == "delete" and isinstance(src_idx, int) and src_idx in orig_slides_by_1idx:
+                diff_entries.append(
+                    {
+                        "slide_id": sid,
+                        "action": "delete",
+                        "source_slide_index": src_idx,
+                        "output_slide_number": None,
+                        "before": starting_before_map.get(src_idx),
+                        "after": None,
+                        "reason": reason or "Deleted per deck spec.",
+                    }
+                )
+                continue
+
+            if action == "keep" and isinstance(src_idx, int) and src_idx in orig_slides_by_1idx:
+                kept_or_edited_1idxs.add(src_idx)
+                desired_order_els.append(orig_sld_el_by_1idx[src_idx])
+                snap_obj = starting_before_map.get(src_idx)
+                diff_entries.append(
+                    {
+                        "slide_id": sid,
+                        "action": "keep",
+                        "source_slide_index": src_idx,
+                        "output_slide_number": len(desired_order_els),
+                        "before": snap_obj,
+                        "after": snap_obj,
+                        "unchanged": True,
+                        "reason": reason or "Preserved verbatim without touching XML.",
+                    }
+                )
+                continue
+
+            if action == "edit" and isinstance(src_idx, int) and src_idx in orig_slides_by_1idx:
+                kept_or_edited_1idxs.add(src_idx)
+                slide_obj = orig_slides_by_1idx[src_idx]
+                apply_targeted_edit_to_slide(prs, slide_obj, sl_spec, accent_rgb, exceptions, search_roots)
+                desired_order_els.append(orig_sld_el_by_1idx[src_idx])
+                after_snap = capture_slide_snapshot(slide_obj, len(desired_order_els))
+                diff_entries.append(
+                    {
+                        "slide_id": sid,
+                        "action": "edit",
+                        "source_slide_index": src_idx,
+                        "output_slide_number": len(desired_order_els),
+                        "before": starting_before_map.get(src_idx),
+                        "after": after_snap,
+                        "unchanged": False,
+                        "reason": reason or "Targeted slot edit.",
+                    }
+                )
+                continue
+
+            if action in ("add", "create"):
+                layout = choose_layout(prs, sl_spec)
+                new_slide = prs.slides.add_slide(layout)
+                populate_new_slide(prs, new_slide, sl_spec, accent_rgb, exceptions, search_roots)
+                new_el = prs.slides._sldIdLst[-1]
+                desired_order_els.append(new_el)
+                after_snap = capture_slide_snapshot(new_slide, len(desired_order_els))
+                diff_entries.append(
+                    {
+                        "slide_id": sid,
+                        "action": "add",
+                        "source_slide_index": None,
+                        "output_slide_number": len(desired_order_els),
+                        "before": None,
+                        "after": after_snap,
+                        "unchanged": False,
+                        "reason": reason or "Added new slide inheriting deck master layout.",
+                    }
+                )
+
+        # Remove any original slides that were deleted or omitted from desired order
+        sld_id_lst = prs.slides._sldIdLst
+        keep_el_set = set(desired_order_els)
+        for el in list(sld_id_lst):
+            if el not in keep_el_set:
                 prs.part.drop_rel(el.rId)
-                sld_lst.remove(el)
-        for el in desired_els:
-            sld_lst.remove(el)
-            sld_lst.append(el)
+                sld_id_lst.remove(el)
+
+        # Reorder remaining slides cleanly without modifying slide XML
+        for el in desired_order_els:
+            sld_id_lst.remove(el)
+            sld_id_lst.append(el)
+
     else:
+        # generate or adapt mode
         if template_path and template_path.exists():
             prs = Presentation(str(template_path))
             clear_all_slides(prs)
+            master_preserved = True
         elif starting_path and starting_path.exists():
             prs = Presentation(str(starting_path))
             clear_all_slides(prs)
-            exceptions.append(_exc("template_fallback", "info", "DECK", "Inherited master from starting-deck.pptx.", "Preserved starting master."))
+            master_preserved = True
+            exceptions.append(
+                {
+                    "category": "template_fallback",
+                    "severity": "info",
+                    "slide_id": "DECK",
+                    "message": "target-template.pptx was not provided; inherited master from starting-deck.pptx.",
+                    "mitigation": "Preserved starting deck master and layouts.",
+                }
+            )
         else:
             prs = Presentation()
-            prs.slide_width, prs.slide_height, master_preserved = Inches(13.333), Inches(7.5), False
-            exceptions.append(_exc("missing_template", "warning", "DECK", "No template found; fell back to 16:9 blank deck."))
-        theme_rgb_map, out_num = extract_theme_color_map(prs), 0
+            prs.slide_width = Inches(13.333)
+            prs.slide_height = Inches(7.5)
+            master_preserved = False
+            exceptions.append(
+                {
+                    "category": "missing_template",
+                    "severity": "warning",
+                    "slide_id": "DECK",
+                    "message": "No target-template.pptx found; fell back to standard 16:9 Presentation.",
+                    "mitigation": "Documented honestly in exceptions.",
+                }
+            )
+
+        out_num = 0
         for sl_spec in spec.get("slides") or []:
-            act, src_idx = str(sl_spec.get("action") or "create").lower(), sl_spec.get("source_slide_index")
+            action = str(sl_spec.get("action") or "create").lower()
             sid = str(sl_spec.get("slide_id") or f"S{out_num + 1:02d}")
-            if act == "delete":
-                diff_entries.append({"slide_id": sid, "action": "delete", "source_slide_index": src_idx, "output_slide_number": None, "before": starting_before_map.get(src_idx) if isinstance(src_idx, int) else None, "after": None, "reason": str(sl_spec.get("edit_reason") or "Excluded.")})
+            src_idx = sl_spec.get("source_slide_index")
+            if action == "delete":
+                diff_entries.append(
+                    {
+                        "slide_id": sid,
+                        "action": "delete",
+                        "source_slide_index": src_idx,
+                        "output_slide_number": None,
+                        "before": starting_before_map.get(src_idx) if isinstance(src_idx, int) else None,
+                        "after": None,
+                        "reason": str(sl_spec.get("edit_reason") or "Excluded during adaptation."),
+                    }
+                )
                 continue
-            planned = collect_slide_chart_requests(sl_spec, mode, starting_charts_by_slide, starting_path, search_roots, exceptions)
-            nsl = prs.slides.add_slide(choose_layout(prs, sl_spec, bool(planned)))
+
+            layout = choose_layout(prs, sl_spec)
+            new_slide = prs.slides.add_slide(layout)
             out_num += 1
-            populate_new_slide(prs, nsl, sl_spec, accent_rgb, theme_rgb_map, exceptions, search_roots, planned, out_num, migration_tasks)
-            diff_entries.append({"slide_id": sid, "action": "adapt" if mode == "adapt" and src_idx else act, "source_slide_index": src_idx, "output_slide_number": out_num, "before": starting_before_map.get(src_idx) if isinstance(src_idx, int) else None, "after": capture_slide_snapshot(nsl, out_num), "unchanged": False, "reason": str(sl_spec.get("edit_reason") or f"{mode} slide")})
+            populate_new_slide(prs, new_slide, sl_spec, accent_rgb, exceptions, search_roots)
+            after_snap = capture_slide_snapshot(new_slide, out_num)
+            diff_entries.append(
+                {
+                    "slide_id": sid,
+                    "action": "adapt" if mode == "adapt" and src_idx else action,
+                    "source_slide_index": src_idx,
+                    "output_slide_number": out_num,
+                    "before": starting_before_map.get(src_idx) if isinstance(src_idx, int) else None,
+                    "after": after_snap,
+                    "unchanged": False,
+                    "reason": str(sl_spec.get("edit_reason") or f"{mode} slide"),
+                }
+            )
 
     ensure_dir(out_pptx.parent)
     prs.save(str(out_pptx))
-    migrated_charts = migrate_native_charts_ooxml(out_pptx, migration_tasks)
-    if migrated_charts:
-        by_on: dict[int, list[dict[str, Any]]] = {}
-        for mc in migrated_charts:
-            by_on.setdefault(int(mc["output_slide_number"]), []).append(mc)
-        for entry in diff_entries:
-            on = entry.get("output_slide_number")
-            if isinstance(on, int) and on in by_on:
-                entry["migrated_charts"] = by_on[on]
-                if isinstance(entry.get("after"), dict):
-                    entry["after"]["chart_count"] = int(entry["after"].get("chart_count", 0)) + len(by_on[on])
-                    entry["after"]["chart_parts"] = [c["dest_chart_part"] for c in by_on[on]]
 
     diff_log = {
-        "case_id": spec.get("case_id") or profile.get("case_id") or "UNKNOWN_CASE", "mode": mode, "timestamp": ts,
+        "case_id": spec.get("case_id") or profile.get("case_id") or "UNKNOWN_CASE",
+        "mode": mode,
+        "timestamp": ts,
         "change_summary": spec.get("change_summary") or "",
         "template_used": template_path.as_posix() if template_path and template_path.exists() else None,
         "starting_deck_used": starting_path.as_posix() if starting_path and starting_path.exists() else None,
-        "snapshot_before_edit": snapshot_saved, "baseline_snapshot": profile.get("baseline_snapshot_path"),
-        "output_pptx": out_pptx.as_posix(), "output_sha256": sha256_file(out_pptx),
-        "output_slide_count": len(prs.slides), "master_preserved": master_preserved,
-        "migrated_charts": migrated_charts, "slide_diffs": diff_entries, "build_exceptions": exceptions,
+        "snapshot_before_edit": snapshot_saved,
+        "baseline_snapshot": profile.get("baseline_snapshot_path"),
+        "output_pptx": out_pptx.as_posix(),
+        "output_sha256": sha256_file(out_pptx),
+        "output_slide_count": len(prs.slides),
+        "master_preserved": master_preserved,
+        "slide_diffs": diff_entries,
+        "build_exceptions": exceptions,
     }
-    atomic_write_json(work_dir / "diff_log.json", diff_log)
-    print(f"[build_or_edit_deck] mode={mode} slides={len(prs.slides)} migrated_charts={len(migrated_charts)} master_preserved={master_preserved} exceptions={len(exceptions)} out={out_pptx.as_posix()}")
+    diff_path = work_dir / "diff_log.json"
+    atomic_write_json(diff_path, diff_log)
+
+    print(
+        f"[build_or_edit_deck] mode={mode} slides={len(prs.slides)} "
+        f"master_preserved={master_preserved} exceptions={len(exceptions)} "
+        f"out={out_pptx.as_posix()}"
+    )
     return 0
 
 
